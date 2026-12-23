@@ -161,14 +161,19 @@ struct server_mbatch {
     }
 };
 
+// transient vision: the encoded embeddings of the media chunks in host memory, by chunk index
+using server_host_embd  = std::shared_ptr<const std::vector<float>>;
+using server_host_embds = std::map<size_t, server_host_embd>;
+
 struct server_media : common_batch::embd_source {
     std::shared_ptr<mtmd_batch> batch;
+    server_host_embd host; // used instead of batch if set
     const mtmd_input_chunk * chunk;
     llama_pos pos;
     const mtmd_image_tokens * image;
 
-    server_media(const server_mbatch & src, const mtmd_input_chunk * chunk, llama_pos pos, bool mrope) :
-        batch(src.batch), chunk(chunk), pos(pos), image(mrope ? mtmd_input_chunk_get_tokens_image(chunk) : nullptr) {}
+    server_media(const server_mbatch & src, const server_host_embd & host, const mtmd_input_chunk * chunk, llama_pos pos, bool mrope) :
+        batch(src.batch), host(host), chunk(chunk), pos(pos), image(mrope ? mtmd_input_chunk_get_tokens_image(chunk) : nullptr) {}
 
     int32_t transfer(llama_batch_ext * dst, llama_seq_id seq_id, int32_t offset, int32_t n) const override {
         return mtmd_batch_transfer_output(batch.get(), chunk, dst, seq_id, pos, offset, n);
@@ -184,7 +189,11 @@ struct server_media : common_batch::embd_source {
             positions[2] = v.x;
             positions[3] = v.z;
         }
-        dst.add_embd(*this, row, width, positions, seq_id, output);
+        if (host) {
+            dst.add_embd({ host->data() + (size_t) row * width, 1, width }, positions, seq_id, output);
+        } else {
+            dst.add_embd(*this, row, width, positions, seq_id, output);
+        }
     }
 };
 
@@ -346,6 +355,11 @@ struct server_slot {
     mtmd_context * mctx = nullptr;
     server_mbatch mbatch;
 
+    // transient vision (env MTMD_TRANSIENT_VISION=1): mctx is metadata only, tvis loads the projector to encode
+    // tv_embd holds the encoded embeddings of the media chunks of the task that are not decoded yet, by chunk index
+    mtmd_helper_transient * tvis = nullptr;
+    server_host_embds tv_embd;
+
     struct tts_ctx {
         mtmd_helper::gen_audio ctx;
         std::vector<float> h_state_prompt; // the first h_state after step_prompt done
@@ -486,6 +500,13 @@ struct server_slot {
         prompt.clear();
 
         shares_cells = false;
+
+        // elastic KV (LLAMA_KV_ELASTIC): release the cells that are free now
+        for (llama_context * ctx : { ctx_tgt, ctx_dft }) {
+            if (ctx && !llama_memory_is_paged(ctx)) {
+                llama_memory_elastic_shrink(ctx, true);
+            }
+        }
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -570,6 +591,7 @@ struct server_slot {
 
         // clear multimodal state
         mbatch = {};
+        tv_embd.clear();
 
         tts.reset();
 
@@ -1065,17 +1087,90 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     return 0;
 }
 
+// host memory for the embeddings of one transient encode; at least one batch is always encoded, the chunks after the
+// limit are encoded by a later acquire (a long video must not pile up all its frames in RAM)
+static constexpr size_t SERVER_TRANSIENT_EMBD_MAX = 256u*1024*1024;
+
+// transient vision: load the projector once for the media chunks of the prompt from idx on, keep their embeddings
+// on the host by chunk index, free the projector and restore the LLM memory before any decode
+// returns 0 on success
+static int encode_mtmd_transient(const server_slot & slot, server_host_embds & tv_embd, size_t idx) {
+    GGML_ASSERT(slot.tvis);
+    const auto & input_tokens = slot.task->tokens;
+
+    mtmd_context * full = mtmd_helper_transient_acquire(slot.tvis);
+    if (!full) {
+        SLT_ERR(slot, "%s", "transient vision: cannot load the projector, see the log above\n");
+        return -1;
+    }
+
+    const size_t n_embd = llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
+
+    const mtmd::input_chunk_ptr * chunk = &input_tokens.find_chunk(idx);
+    size_t chunk_idx = idx;
+    size_t n_bytes   = 0;
+    int    ret       = 0;
+    while (chunk != nullptr && n_bytes < SERVER_TRANSIENT_EMBD_MAX) {
+        mtmd::batch_ptr mbatch(mtmd_batch_init(full));
+        GGML_ASSERT(mtmd_batch_add_chunk(mbatch.get(), chunk->get()) == 0);
+
+        // the chunks of this batch, and the first one of the next
+        std::vector<std::pair<const mtmd_input_chunk *, size_t>> members = { { chunk->get(), chunk_idx } };
+        size_t n_batch_bytes = mtmd_input_chunk_get_n_tokens(chunk->get())*n_embd*sizeof(float);
+        size_t idx_cur = chunk_idx;
+        chunk = nullptr;
+        while (true) {
+            auto [next_chunk, next_idx] = input_tokens.find_next_media_chunk(idx_cur);
+            if (next_chunk == nullptr) {
+                break;
+            }
+            const size_t nb = mtmd_input_chunk_get_n_tokens(next_chunk->get())*n_embd*sizeof(float);
+            if (n_bytes + n_batch_bytes + nb > SERVER_TRANSIENT_EMBD_MAX || mtmd_batch_add_chunk(mbatch.get(), next_chunk->get()) != 0) {
+                chunk     = next_chunk;
+                chunk_idx = next_idx;
+                break;
+            }
+            members.push_back({ next_chunk->get(), next_idx });
+            n_batch_bytes += nb;
+            idx_cur = next_idx;
+        }
+
+        const int64_t t_start = ggml_time_us();
+        if (mtmd_batch_encode(mbatch.get()) != 0) {
+            SLT_ERR(slot, "transient vision: failed to encode the mtmd batch at chunk idx = %zu\n", members[0].second);
+            ret = -1;
+            break;
+        }
+        SLT_INF(slot, "transient vision: encoded %zu media chunk(s) from idx = %zu in %.1f ms\n", members.size(), members[0].second,
+                (ggml_time_us() - t_start)/1000.0);
+
+        for (const auto & [c, i] : members) {
+            const float * e = mtmd_batch_get_output_embd(mbatch.get(), c);
+            GGML_ASSERT(e != nullptr);
+            tv_embd[i] = std::make_shared<const std::vector<float>>(e, e + mtmd_input_chunk_get_n_tokens(c)*n_embd);
+        }
+        n_bytes += n_batch_bytes;
+    }
+
+    if (mtmd_helper_transient_release(slot.tvis) != 0) {
+        SLT_ERR(slot, "%s", "transient vision: the LLM memory could not be restored\n");
+        ret = -1;
+    }
+
+    return ret;
+}
+
 // returns 0 on success
 // caller need to update prompt.tokens after a successful call to keep track of the processing progress
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
 //       slot is passed as const to avoid accidental modification of the slot state
 //       some pointers are allowed to be used, they are not used by to_json()
-static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, size_t idx, size_t & n_tokens_out) {
+static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, server_host_embds & tv_embd, size_t idx, size_t & n_tokens_out) {
     GGML_ASSERT(slot.mctx);
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
-    if (encode_mtmd_chunk(slot, mbatch, idx) != 0) {
+    if (slot.tvis ? (!tv_embd.count(idx) && encode_mtmd_transient(slot, tv_embd, idx) != 0) : encode_mtmd_chunk(slot, mbatch, idx) != 0) {
         return -1;
     }
 
@@ -1083,7 +1178,7 @@ static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, 
     struct cb_data_t {
         const server_slot & slot;
         server_media media;
-    } data = { slot, { mbatch, chunk.get(), pos, mtmd_decode_use_mrope(mctx) } };
+    } data = { slot, { mbatch, slot.tvis ? tv_embd.at(idx) : nullptr, chunk.get(), pos, mtmd_decode_use_mrope(mctx) } };
 
     static mtmd_helper_post_decode_range_callback cb = [](int32_t offset, int32_t n, void * user_data) {
         const auto & data = *static_cast<cb_data_t *>(user_data);
@@ -1102,6 +1197,18 @@ static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, 
 
     llama_pos new_n_past;
     n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
+
+    if (slot.tvis) {
+        static mtmd_helper_post_decode_callback cb_host = [](const mtmd_helper_embd_batch * b, void * user_data) {
+            const auto & host = *static_cast<cb_data_t *>(user_data)->media.host;
+            return cb((int32_t) ((b->embd - host.data()) / b->n_embd), b->n_tokens, user_data);
+        };
+        tv_embd.erase(idx); // data keeps it until it is decoded
+        // the helper only reads the embeddings
+        return mtmd_helper_decode_image_chunk(mctx, slot.ctx_tgt, chunk.get(), const_cast<float *>(data.media.host->data()), pos, slot.id,
+                llama_n_batch(slot.ctx_tgt), &new_n_past, slot.spec ? cb_host : nullptr, &data);
+    }
+
     return mtmd_helper_decode_batch_chunk(mctx, slot.ctx_tgt, chunk.get(), mbatch.batch.get(), pos, slot.id,
             llama_n_batch(slot.ctx_tgt), &new_n_past, slot.spec ? cb : nullptr, &data);
 }
@@ -1121,6 +1228,13 @@ public:
 
     mtmd_context * mctx = nullptr;
     mtmd_helper_cap mtmd_cap = {};
+
+    // transient vision (env MTMD_TRANSIENT_VISION=1, opt-in): mctx is a metadata-only context for tokenization, the
+    // projector weights are loaded only to encode, with the LLM memory paged out as far as they need
+    // (env LLAMA_KV_SPILL_DIR: where live KV blocks may be spilled, MTMD_VISION_MARGIN_MIB: memory kept free)
+    bool transient_vision = false;
+    mtmd_helper_transient * tvis = nullptr;
+
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
@@ -1259,6 +1373,59 @@ private:
         prompt_cache->flush_to_disk();
     }
 
+    // elastic KV (LLAMA_KV_ELASTIC): the last check of the free memory
+    int64_t t_elastic_check_us = 0;
+
+    // release the unused tail of the elastic KV buffers when the free memory is below the threshold
+    // called between tasks, at most once per second, so that the server gives memory back to other programs while it idles
+    void elastic_maintain() {
+        if (sleeping || ctx_tgt == nullptr) {
+            return;
+        }
+
+        const int64_t t_now_us = ggml_time_us();
+        if (t_now_us - t_elastic_check_us < 1000*1000) {
+            return;
+        }
+        t_elastic_check_us = t_now_us;
+
+        for (llama_context * ctx : { ctx_tgt, ctx_dft }) {
+            if (ctx && !llama_memory_is_paged(ctx)) {
+                llama_memory_elastic_shrink(ctx, false);
+            }
+        }
+    }
+
+    // the tokens that fit in the elastic KV cache with the memory that is free now
+    static std::string elastic_fit_info(const llama_memory_elastic_info & info) {
+        return string_format("%u tokens fit in the KV cache with the memory that is free now "
+                "(%u of %u cells allocated, %u used, free memory %.0f MiB, kept free %.0f MiB)",
+                info.n_cells_fit, info.n_cells, info.n_cells_max, info.n_cells_used,
+                info.bytes_free/1024.0/1024.0, info.bytes_min_free/1024.0/1024.0);
+    }
+
+    // elastic KV: the cells the prompt still needs must fit in the memory that is free now
+    // else fail the task now and keep the cached prompt
+    bool elastic_prompt_fits(server_slot & slot) {
+        llama_memory_elastic_info info;
+        if (!llama_memory_elastic_get(ctx_tgt, &info)) {
+            return true;
+        }
+
+        // the prompt tokens that are not in the cache, and one generated token
+        const int64_t n_new  = (int64_t) slot.task->n_tokens() - slot.prompt.n_tokens();
+        const int64_t n_need = (int64_t) info.n_cells_used + n_new + 1;
+        if (n_need <= (int64_t) info.n_cells_fit) {
+            return true;
+        }
+
+        send_error(slot, string_format("not enough free memory for the KV cache of this request: it needs %" PRId64 " tokens, %s",
+                    n_need, elastic_fit_info(info).c_str()), ERROR_TYPE_UNAVAILABLE);
+        slot.release();
+
+        return false;
+    }
+
     void destroy() {
         flush_prompt_cache();
 
@@ -1267,6 +1434,10 @@ private:
 
         ctx_dft   = nullptr;
         model_dft = nullptr;
+
+        // before the context whose memory it pages
+        mtmd_helper_transient_free(tvis);
+        tvis = nullptr;
 
         llama_init.reset();
 
@@ -1387,7 +1558,13 @@ private:
             mparams.progress_callback_user_data = &load_progress_mmproj;
         }
 
+        {
+            const char * env = getenv("MTMD_TRANSIENT_VISION");
+            transient_vision = has_mmproj && env != nullptr && atoi(env) != 0;
+        }
+
         // get the memory usage of mmproj, also used to check image_max_tokens against n_ubatch
+        // note: measured without allocating anything
         mtmd_memory_usage mmproj_usage = {{}, -1, false};
         int64_t mmproj_usage_t_us = 0;
         if (has_mmproj) {
@@ -1398,7 +1575,8 @@ private:
 
         // optionally fit mmproj memory usage, also read by --moe-cache-fit as its margin
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && (params_base.fit_params || params_base.moe_cache_fit) && !is_resume) {
+        // a transient projector gets its memory from the paged-out LLM memory, the fit does not reserve it
+        if (has_mmproj && (params_base.fit_params || params_base.moe_cache_fit) && !is_resume && !transient_vision) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
@@ -1524,12 +1702,40 @@ private:
                 }
             }
 
-            mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
-            if (mctx == nullptr) {
-                SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
-                return false;
+            if (transient_vision) {
+                // the same parameters for both contexts, so that the chunks of one are the chunks of the other
+                mtmd_context_params mparams_meta = mparams;
+                mparams_meta.warmup = false;
+                mctx = mtmd_init_from_file_meta(mmproj_path.c_str(), model_tgt, mparams_meta);
+                if (mctx == nullptr) {
+                    SRV_ERR("failed to load multimodal model metadata, '%s'\n", mmproj_path.c_str());
+                    return false;
+                }
+                load_progress_callback(1.0f, &load_progress_mmproj);
+
+                const char * env_margin = getenv("MTMD_VISION_MARGIN_MIB");
+                mtmd_helper_transient_params tparams = mtmd_helper_transient_params_default();
+                tparams.mmproj_path = mmproj_path.c_str();
+                tparams.mparams     = mparams;
+                tparams.spill_dir   = getenv("LLAMA_KV_SPILL_DIR");
+                if (env_margin) {
+                    tparams.margin_bytes = (size_t) (std::max(0.0, atof(env_margin))*1024*1024);
+                }
+                tvis = mtmd_helper_transient_init(model_tgt, ctx_tgt, &tparams);
+                if (tvis == nullptr) {
+                    SRV_ERR("failed to set up transient vision for '%s'\n", mmproj_path.c_str());
+                    return false;
+                }
+                SRV_INF("transient vision: no resident projector, '%s' is loaded only to encode (%.2f MiB with margin)\n",
+                        mmproj_path.c_str(), mtmd_helper_transient_bytes_needed(tvis)/1024.0/1024.0);
+            } else {
+                mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
+                if (mctx == nullptr) {
+                    SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
+                    return false;
+                }
+                SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
             }
-            SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
 
             init_opt.video_params.fps_target = params_base.video_fps;
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
@@ -1550,6 +1756,12 @@ private:
         mtmd_cap = mtmd_helper_get_capabilities(model_tgt, mctx);
         // the helper only knows about the built-in video decoder
         mtmd_cap.video = mtmd_cap.video || (mtmd_cap.vision && init_opt.video_params.decoder != nullptr);
+
+        // audio input, streams and generation compute with mctx outside the slot encode path
+        if (transient_vision && (mtmd_cap.audio || mtmd_cap.audio_stream || mtmd_cap.audio_duplex || mtmd_cap.audio_gen)) {
+            SRV_ERR("%s", "transient vision supports projectors without audio only\n");
+            return false;
+        }
 
         if (!llama_memory_can_shift(llama_get_memory(ctx_tgt))) {
             if (params_base.ctx_shift) {
@@ -1712,6 +1924,7 @@ private:
             slot.n_ctx   = n_ctx_slot();
 
             slot.mctx                   = mctx;
+            slot.tvis                   = tvis;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
 
             if (has_cap_tts()) {
@@ -1851,6 +2064,9 @@ private:
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
+        });
+        queue_tasks.on_idle([this]() {
+            elastic_maintain();
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -3909,6 +4125,8 @@ private:
 
                 metrics_flush_idle();
 
+                elastic_maintain();
+
                 return; // skip further processing
 
             } else {
@@ -3918,6 +4136,18 @@ private:
                 task.id = queue_tasks.get_new_id();
                 queue_tasks.post(std::move(task));
             }
+        }
+
+        // transient vision: a failed restore leaves the LLM memory paged out, with its data safe; nothing can decode
+        // until it is back, so retry it here and fail the busy slots instead of decoding into missing buffers
+        if (tvis && llama_memory_is_paged(ctx_tgt) && mtmd_helper_transient_release(tvis) != 0) {
+            for (auto & slot : slots) {
+                if (slot.is_processing()) {
+                    send_error(slot, "the model memory is paged out and could not be restored", ERROR_TYPE_SERVER);
+                    slot.release();
+                }
+            }
+            return;
         }
 
         try {
@@ -4392,6 +4622,8 @@ private:
                     // used to determine the number of tokens added to the batch for the current slot
                     const auto n_tokens_prev = batch.size();
 
+                    const bool prompt_new = slot.state == SLOT_STATE_STARTED;
+
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
                         slot.stats.update_prompt_start();
@@ -4722,6 +4954,10 @@ private:
                         slot.shares_cells = false;
                     }
 
+                    if (prompt_new && !elastic_prompt_fits(slot)) {
+                        return;
+                    }
+
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                     bool wait_shared = false;
                     if (slot.task->n_tokens_shared > 0) {
@@ -4798,7 +5034,7 @@ private:
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
                         queue_tasks.yield_to_queue([&]() {
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                            res = process_mtmd_chunk(slot, slot.mbatch, slot.tv_embd, cur_token_idx, n_tokens_out);
                         });
 
                         if (res != 0) {
@@ -5002,15 +5238,19 @@ private:
             const auto & chunk = input_tokens.find_chunk(cur_token_idx);
 
             int32_t res = 0;
-            if (!slot.mbatch.contains(cur_token_idx)) {
+            if (slot.tvis ? !slot.tv_embd.count(cur_token_idx) : !slot.mbatch.contains(cur_token_idx)) {
                 // encode on the worker thread, so we can still handle metrics tasks
                 queue_tasks.yield_to_queue([&]() {
-                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                    res = slot.tvis ? encode_mtmd_transient(slot, slot.tv_embd, cur_token_idx)
+                                    : encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
                 });
             }
 
+            const auto host = slot.tvis && res == 0 ? slot.tv_embd.at(cur_token_idx) : nullptr;
+            slot.tv_embd.erase(cur_token_idx); // the batch keeps it until it is decoded
+
             const int32_t n_batch_before = batch.size();
-            if (res != 0 || !batch.add_media(slot.id, { slot.mbatch, chunk.get(), slot.prompt.tokens.pos_next(), mtmd_decode_use_mrope(slot.mctx) }, slot.need_embd())) {
+            if (res != 0 || !batch.add_media(slot.id, { slot.mbatch, host, chunk.get(), slot.prompt.tokens.pos_next(), mtmd_decode_use_mrope(slot.mctx) }, slot.need_embd())) {
                 SLT_ERR(slot, "%s", "failed to process mtmd chunk\n");
                 // the batch must not keep the entries of a released slot
                 batch.truncate(n_tokens_prev);
@@ -5144,6 +5384,32 @@ private:
         });
 
         if (ret != 0) {
+            // elastic KV: below its maximum size, the KV cache is limited by the memory that is free now
+            llama_memory_elastic_info einfo;
+            if (ret == 1 && llama_memory_elastic_get(ctx_tgt, &einfo) && einfo.n_cells < einfo.n_cells_max) {
+                if (try_clear_idle_slots()) {
+                    SRV_WRN("the elastic KV cache cannot grow, retrying after clearing an idle slot, off = %d, n_batch = %d\n", off, n_batch);
+
+                    return false;
+                }
+
+                const std::string err = "not enough free memory to grow the KV cache: " + elastic_fit_info(einfo);
+
+                SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
+
+                for (auto & slot : slots) {
+                    if (slot.is_processing()) {
+                        send_error(slot, err, ERROR_TYPE_UNAVAILABLE);
+                        slot.release();
+
+                        // the batch was partly decoded, as below
+                        slot.prompt_clear();
+                    }
+                }
+
+                throw std::runtime_error(err);
+            }
+
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
             // get a cell and no smaller batch can fit: make room by pausing a request.
             // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
