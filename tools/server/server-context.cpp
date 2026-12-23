@@ -457,6 +457,22 @@ struct server_slot {
 
         const int64_t t_start = ggml_time_us();
 
+        for (llama_context * ctx : { ctx_tgt, ctx_dft }) {
+            if (ctx && llama_memory_is_paged(ctx) && llama_memory_page_in(ctx, nullptr) != 0) {
+                SLT_ERR(*this, "%s", "failed to page in the memory before saving the prompt state\n");
+                return false;
+            }
+        }
+
+        if (prompt_cache.is_direct()) {
+            const server_prompt_cache_disk_direct direct = { ctx_tgt, ctx_dft, id };
+            const bool ok = prompt_cache.disk->save(prompt, nullptr, &direct);
+            if (ok) {
+                SLT_TRC(*this, "prompt cache direct save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+            }
+            return ok;
+        }
+
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
@@ -1994,11 +2010,13 @@ private:
             params_base.cache_idle_slots = false;
         }
 
-        if (params_base.cache_ram_mib != 0) {
+        if (params_base.cache_ram_mib != 0 || !params_base.cache_disk_path.empty()) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
-            } else {
+            } else if (params_base.cache_ram_mib > 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %d MiB\n", params_base.cache_ram_mib);
+            } else {
+                SRV_TRC("%s", "RAM prompt cache is disabled, using the disk prompt cache directly\n");
             }
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
@@ -2017,11 +2035,7 @@ private:
                 prompt_cache->disk->lora       = params_base.lora_adapters;
             }
         } else {
-            SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
-
-            if (!params_base.cache_disk_path.empty()) {
-                SRV_WRN("%s", "--cache-disk needs the prompt cache, it is ignored\n");
-            }
+            SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` or `--cache-disk PATH` to enable it\n");
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 

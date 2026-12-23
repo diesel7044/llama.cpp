@@ -4596,7 +4596,40 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     return res;
 }
 
+size_t llama_context::state_seq_append_file(llama_seq_id seq_id, const char * filepath) {
+    llama_file file(filepath, "ab");
+
+    llama_io_write_file io(&file);
+    io.write(&io_magic, sizeof(io_magic));
+    io.write(&seq_id, sizeof(seq_id));
+
+    return state_seq_write_data(io, seq_id, 0);
+}
+
+size_t llama_context::state_seq_load_file_at(llama_seq_id seq_id, const char * filepath, size_t offset) {
+    llama_file file(filepath, "rb");
+    file.seek(offset, SEEK_SET);
+
+    llama_io_read_file io(&file);
+    uint32_t magic_read;
+    io.read(&magic_read, sizeof(magic_read));
+    if (io_magic != magic_read) {
+        throw std::runtime_error("wrong sequence state magic");
+    }
+
+    llama_seq_id seq_id_read;
+    io.read(&seq_id_read, sizeof(seq_id_read));
+
+    return state_seq_read_data(io, seq_id, 0);
+}
+
 size_t llama_context::state_write_data(llama_io_write_i & io) {
+    if (memory_is_paged()) {
+        throw std::runtime_error("the memory is paged out, call llama_memory_page_in first");
+    }
+
+    elastic_check();
+
     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
 
     // write model info
@@ -5838,6 +5871,28 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+size_t llama_state_seq_append_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id) {
+    ctx->synchronize();
+
+    try {
+        return ctx->state_seq_append_file(seq_id, filepath);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving sequence state: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_state_seq_load_file_at(llama_context * ctx, const char * filepath, size_t offset, llama_seq_id seq_id) {
+    ctx->synchronize();
+
+    try {
+        return ctx->state_seq_load_file_at(seq_id, filepath, offset);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading sequence state: %s\n", __func__, err.what());
+        return 0;
+    }
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

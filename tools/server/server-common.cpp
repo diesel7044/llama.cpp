@@ -2624,9 +2624,9 @@ server_role_type server_role::get_role() {
     return server_role_type_from_str(role ? role : "");
 }
 
-std::thread server_role::setup(const std::function<void(int)> & shutdown_handler) {
+std::thread server_role::setup(const std::function<void(int)> & shutdown_handler, bool graceful_eof) {
     // setup thread for monitoring stdin
-    return std::thread([shutdown_handler]() {
+    return std::thread([shutdown_handler, graceful_eof]() {
         // wait for EOF on stdin
         SRV_INF("%s", "child server monitoring thread started, waiting for EOF on stdin...\n");
         bool eof = false;
@@ -2644,8 +2644,14 @@ std::thread server_role::setup(const std::function<void(int)> & shutdown_handler
             }
         }
         if (eof) {
-            SRV_INF("%s", "EOF on stdin detected, forcing shutdown...\n");
-            exit(1);
+            if (graceful_eof) {
+                // give the instance a chance to save its prompt cache before exiting
+                SRV_INF("%s", "EOF on stdin detected, shutting down gracefully...\n");
+                shutdown_handler(0);
+            } else {
+                SRV_INF("%s", "EOF on stdin detected, forcing shutdown...\n");
+                exit(1);
+            }
         }
     });
 }

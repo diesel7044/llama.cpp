@@ -181,6 +181,14 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 // callers must also check the model weights and adapters
 LLAMA_API uint64_t llama_state_seq_compat_id(const llama_context * ctx);
 
+// Append the raw state of seq_id to a file (same bytes as llama_state_seq_get_data_ext flags 0).
+// Returns the number of bytes written, or 0 on error.
+LLAMA_API size_t llama_state_seq_append_file(llama_context * ctx, const char * path, llama_seq_id seq_id);
+
+// Read a raw sequence state block at offset from a file into seq_id.
+// Returns the number of bytes read, or 0 on error.
+LLAMA_API size_t llama_state_seq_load_file_at(llama_context * ctx, const char * path, size_t offset, llama_seq_id seq_id);
+
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);

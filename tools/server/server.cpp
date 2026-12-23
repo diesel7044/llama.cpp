@@ -935,7 +935,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
     // optionally, notify router server that this instance is ready
     std::thread monitor_thread;
     if (managed) {
-        monitor_thread = role.setup(shutdown_handler);
+        monitor_thread = role.setup(shutdown_handler, true);
         // the router tracks device memory from these reports
         if (!memory.is_null()) {
             info["memory"] = memory;

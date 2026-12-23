@@ -916,7 +916,7 @@ struct server_role {
 
     // register the shutdown_handler to be called by the router
     // return the monitoring thread (to be joined by the caller)
-    std::thread setup(const std::function<void(int)> & shutdown_handler);
+    std::thread setup(const std::function<void(int)> & shutdown_handler, bool graceful_eof = false);
 
     // notify router server for status changes (e.g. loading, downloading, sleeping, etc.)
     // message will be handled by server_models::handle_child_state() on the router side

@@ -91,6 +91,13 @@ struct server_prompt_cache_state {
     }
 };
 
+// a slot's contexts used to save or restore its state without a RAM copy
+struct server_prompt_cache_disk_direct {
+    llama_context * tgt = nullptr;
+    llama_context * dft = nullptr;
+    int32_t id_slot     = 0;
+};
+
 // prompt cache on disk, one file per prompt in a flat directory: {compat}-{prompt hash}.cache
 // file: header | tokens | state | draft state | checkpoints
 // the directory can be shared by many servers, every operation holds a lock on it
@@ -125,12 +132,15 @@ struct server_prompt_cache_disk {
 
     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
     bool save(const server_prompt_cache_state & state);
+    bool save(const server_prompt & prompt, const server_prompt_data * data, const server_prompt_cache_disk_direct * direct = nullptr);
 
     // loads the saved prompt that shares the longest prefix with the tokens
     // n_prefix_min: the saved prompt must share over min_tokens more tokens than this
     // n_tokens_max: longer saved prompts are skipped
     // f_keep_min: fraction of the slot or RAM prompt kept by the best match so far
-    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min = -1.0f);
+    // found: set when a file was chosen, even if its state could not be read
+    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
+            float f_keep_min = -1.0f, const server_prompt_cache_disk_direct * direct = nullptr, bool * found = nullptr);
 
     // same match as load(), but only among the files that are already known: the directory is not accessed
     bool has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
@@ -144,7 +154,7 @@ private:
     // the prompts are compared by their tokens in RAM, no file is read
     entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
 
-    bool read(entry_list::iterator it, server_prompt_cache_state & state);
+    bool read(entry_list::iterator it, server_prompt_cache_state & state, const server_prompt_cache_disk_direct * direct = nullptr);
 
     entry_list::iterator remove(entry_list::iterator it);
 
@@ -170,7 +180,8 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
 
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
-        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
+        this->direct     = limit_size_mib == 0;
+        this->limit_size = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
     }
 
@@ -204,6 +215,11 @@ struct server_prompt_cache {
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
 
     void update();
+
+    // true when the disk cache works without the RAM cache: states go straight to/from the contexts
+    bool is_direct() const { return direct && disk != nullptr; }
+
+    bool direct = false; // --cache-ram 0
 
     // saves all the states to disk, they stay in the RAM
     void flush_to_disk();

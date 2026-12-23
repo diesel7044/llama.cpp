@@ -222,6 +222,10 @@ struct llama_context {
      const llama_token * tokens,
                 size_t   n_token_count);
 
+    // the state as state_seq_get_data() gives it, streamed to the end of a file and from an offset in it
+    size_t state_seq_append_file (llama_seq_id seq_id, const char * filepath);
+    size_t state_seq_load_file_at(llama_seq_id seq_id, const char * filepath, size_t offset);
+
     //
     // perf
     //

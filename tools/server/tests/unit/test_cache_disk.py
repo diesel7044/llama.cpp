@@ -254,3 +254,98 @@ def test_cache_disk_lora():
     process_prompt(PROMPT_A)
     server.stop()
     assert len(cache_files()) == 1
+
+
+def test_cache_disk_direct_dialogs():
+    server.cache_ram = 0
+    server.start()
+    process_prompt(PROMPT_A)
+    assert len(cache_files()) == 0
+
+    # the outgoing slot goes straight to disk, with no RAM copy
+    timings = process_prompt(PROMPT_B)
+    assert timings["cache_n"] == 0
+    assert len(cache_files()) == 1
+
+    # back to A is restored from disk
+    timings = process_prompt(PROMPT_A)
+    assert timings["cache_n"] == len(PROMPT_A)
+    assert timings["prompt_n"] == 0
+    assert TAG_DISK_LOAD in read_log()
+    assert len(cache_files()) == 2
+    assert get_metric("loads_total") == 1
+    assert get_metric("saves_total") == 2
+
+    # a restart restores A again
+    server.stop()
+    server.start()
+    timings = process_prompt(PROMPT_A + [7, 8, 9])
+    assert timings["cache_n"] == len(PROMPT_A)
+    assert timings["prompt_n"] == 3
+    assert get_metric("loads_total") == 1
+    assert get_metric("load_bytes_total") > 0
+    server.stop()
+
+
+def test_cache_disk_direct_large_state():
+    server.cache_ram = 0
+    server.n_ctx = 2048
+    server.start()
+
+    # larger than a small RAM cache could ever hold
+    prompt_a = PROMPT_A * 9
+    process_prompt(prompt_a)
+    server.stop()
+
+    files = cache_files()
+    assert len(files) == 1
+    assert os.path.getsize(files[0]) > 1024 * 1024
+
+    server.start()
+    timings = process_prompt(prompt_a + [7, 8, 9])
+    assert timings["cache_n"] == len(prompt_a)
+    assert timings["prompt_n"] == 3
+    assert get_metric("loads_total") == 1
+    assert get_metric("load_bytes_total") == os.path.getsize(files[0])
+    assert get_metric('skips_total{reason="quota"}') == 0
+    server.stop()
+
+
+def test_cache_disk_direct_slot_prefix():
+    server.cache_ram = 0
+    server.start()
+    process_prompt(PROMPT_A)
+    assert len(cache_files()) == 0
+
+    # the slot keeps its prefix when no disk file is a better match
+    timings = process_prompt(PROMPT_A[:150] + PROMPT_B[:50])
+    assert timings["cache_n"] == 150
+    assert timings["prompt_n"] == 50
+    assert TAG_DISK_LOAD not in read_log()
+    assert get_metric("loads_total") == 0
+    server.stop()
+
+
+def test_cache_disk_direct_and_ram_exchangeable():
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+    assert len(cache_files()) == 1
+
+    # a file written with the RAM cache loads in direct mode
+    server.cache_ram = 0
+    server.start()
+    timings = process_prompt(PROMPT_A + [7, 8, 9])
+    assert timings["cache_n"] == len(PROMPT_A)
+    assert timings["prompt_n"] == 3
+    assert get_metric("loads_total") == 1
+    server.stop()
+    assert len(cache_files()) == 1
+
+    # a file written in direct mode loads with the RAM cache
+    server.cache_ram = 8192
+    server.start()
+    timings = process_prompt(PROMPT_A + [7, 8, 9])
+    assert timings["cache_n"] == len(PROMPT_A) + 3
+    assert timings["prompt_n"] == 0
+    server.stop()
