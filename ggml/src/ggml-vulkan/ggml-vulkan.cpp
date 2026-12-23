@@ -5613,6 +5613,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         bool coopmat2_decode_vector_support = false;
         bool pipeline_executable_properties_support = false;
         bool internally_sync_support = false;
+        bool global_priority_support = false;
         device->coopmat_support = false;
         device->integer_dot_product = false;
         device->shader_64b_indexing = false;
@@ -5688,6 +5689,9 @@ vk_device ggml_vk_get_device(size_t idx) {
 #endif
             } else if (strcmp(VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME, properties.extensionName) == 0) {
                 internally_sync_support = true;
+            } else if (strcmp(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME, properties.extensionName) == 0 ||
+                       strcmp(VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME, properties.extensionName) == 0) {
+                global_priority_support = true;
             } else if (strcmp("VK_EXT_device_fault", properties.extensionName) == 0) {
                 device->device_fault = true;
             }
@@ -5864,6 +5868,25 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 
         const bool force_disable_f16 = getenv("GGML_VK_DISABLE_F16") != nullptr;
+
+        // Optional global queue priority. Unset means no pNext struct at all, so existing
+        // behavior is byte-for-byte unchanged. The driver is free to ignore the hint.
+        const char * GGML_VK_QUEUE_PRIORITY = getenv("GGML_VK_QUEUE_PRIORITY");
+        bool queue_priority_requested = false;
+        vk::QueueGlobalPriority queue_priority_value = vk::QueueGlobalPriority::eLow;
+        const char * queue_priority_name = "low";
+        if (GGML_VK_QUEUE_PRIORITY != nullptr) {
+            if (strcmp(GGML_VK_QUEUE_PRIORITY, "low") == 0) {
+                queue_priority_requested = true;
+            } else if (strcmp(GGML_VK_QUEUE_PRIORITY, "medium") == 0) {
+                queue_priority_requested = true;
+                queue_priority_value = vk::QueueGlobalPriority::eMedium;
+                queue_priority_name = "medium";
+            } else {
+                GGML_LOG_WARN("ggml_vulkan: ignoring invalid GGML_VK_QUEUE_PRIORITY=%s (expected low or medium)\n",
+                              GGML_VK_QUEUE_PRIORITY);
+            }
+        }
 
         device->fp16 = !force_disable_f16 && fp16_storage && fp16_compute;
 
@@ -6116,6 +6139,22 @@ vk_device ggml_vk_get_device(size_t idx) {
             device_queue_create_infos.push_back({queue_flags, compute_queue_family_index, 2, priorities});
         } else {
             device_queue_create_infos.push_back({queue_flags, compute_queue_family_index, 1, priorities});
+        }
+
+        // Vulkan 1.4 promotes the KHR struct to core; the extension check is an extra safety net.
+        vk::DeviceQueueGlobalPriorityCreateInfoKHR queue_priority_info{};
+        if (queue_priority_requested) {
+            if (!global_priority_support) {
+                GGML_LOG_WARN("ggml_vulkan: GGML_VK_QUEUE_PRIORITY=%s unavailable (extension not supported); using default queue priority\n",
+                              queue_priority_name);
+                queue_priority_requested = false;
+            } else {
+                queue_priority_info.globalPriority = queue_priority_value;
+                for (auto & info : device_queue_create_infos) {
+                    info.pNext = &queue_priority_info;
+                }
+                GGML_LOG_INFO("ggml_vulkan: creating device queues with global priority %s\n", queue_priority_name);
+            }
         }
 
         device->pipeline_executable_properties_support = pipeline_executable_properties_support;
@@ -6525,7 +6564,22 @@ vk_device ggml_vk_get_device(size_t idx) {
             .setQueueCreateInfos(device_queue_create_infos)
             .setPEnabledExtensionNames(device_extensions);
         device_create_info.setPNext(&device_features2);
-        device->device = device->physical_device.createDevice(device_create_info);
+        try {
+            device->device = device->physical_device.createDevice(device_create_info);
+        } catch (const std::exception & err) {
+            if (!queue_priority_requested) {
+                throw;
+            }
+            // Some drivers advertise the extension but refuse LOW/MEDIUM, and some drivers
+            // report priorityCount = 0 despite supporting it. Never fail model loading for a hint.
+            GGML_LOG_WARN("ggml_vulkan: GGML_VK_QUEUE_PRIORITY=%s unavailable (%s); using default queue priority\n",
+                          queue_priority_name, err.what());
+            for (auto & info : device_queue_create_infos) {
+                info.pNext = nullptr;
+            }
+            device_create_info.setQueueCreateInfos(device_queue_create_infos);
+            device->device = device->physical_device.createDevice(device_create_info);
+        }
 
         if (device->device_fault) {
             device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
