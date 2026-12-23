@@ -32,7 +32,8 @@ llama_memory_hybrid::llama_memory_hybrid(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                const char * attn_mmap_dir,
-    const layer_filter_cb & filter_attn_mmap) :
+    const layer_filter_cb & filter_attn_mmap,
+                 uint32_t   kv_size_init) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -56,7 +57,8 @@ llama_memory_hybrid::llama_memory_hybrid(
         "",
         false,
         attn_mmap_dir,
-        filter_attn_mmap
+        filter_attn_mmap,
+        kv_size_init
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -120,7 +122,12 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
         // prepare the attention cache
         auto heads_attn = mem_attn->prepare(ubatches);
         if (heads_attn.empty()) {
-            LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
+            // an elastic cache below its maximum size grows and the batch is tried again, see llama_context::decode
+            if (mem_attn->get_elastic() && mem_attn->get_size() < mem_attn->get_size_max()) {
+                LLAMA_LOG_DEBUG("%s: failed to prepare attention ubatches\n", __func__);
+            } else {
+                LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
+            }
             return std::make_unique<llama_memory_hybrid_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
 
@@ -203,6 +210,15 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdo
 void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     mem_attn->state_write(io, seq_id, flags);
     mem_recr->state_write(io, seq_id, flags);
+}
+
+void llama_memory_hybrid::page_units(std::vector<llama_memory_page_unit> & res) {
+    mem_attn->page_units(res);
+    mem_recr->page_units(res);
+}
+
+void llama_memory_hybrid::elastic_caches(std::vector<llama_kv_cache *> & res) {
+    mem_attn->elastic_caches(res);
 }
 
 void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {

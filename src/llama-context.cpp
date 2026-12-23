@@ -7,6 +7,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-elastic.h"
+#include "llama-memory-pager.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -587,13 +589,21 @@ llama_context::llama_context(
 
     // init the memory module
     if (!hparams.vocab_only) {
+        // opt-in elastic KV capacity: the attention caches start with one chunk of cells
+        // a context that shares the memory of another one keeps the full size
+        uint32_t kv_size_init = 0;
+        if (llama_memory_elastic::requested() && !model.no_alloc() && cparams.ctx_other == nullptr) {
+            kv_size_init = std::min(cparams.n_ctx_seq, llama_memory_elastic::chunk_from_env());
+        }
+
         params_mem = {
-            /*.type_k    =*/ params.type_k,
-            /*.type_v    =*/ params.type_v,
-            /*.swa_full  =*/ params.swa_full,
-            /*.ctx_type  =*/ cparams.ctx_type,
-            /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
-            /*.no_alloc  =*/ model.no_alloc(),
+            /*.type_k       =*/ params.type_k,
+            /*.type_v       =*/ params.type_v,
+            /*.swa_full     =*/ params.swa_full,
+            /*.ctx_type     =*/ cparams.ctx_type,
+            /*.mem_other    =*/ llama_get_memory(cparams.ctx_other),
+            /*.no_alloc     =*/ model.no_alloc(),
+            /*.kv_size_init =*/ kv_size_init,
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
@@ -603,6 +613,8 @@ llama_context::llama_context(
                 (!memory || memory->n_layers_in_file() == 0)) {
             throw std::runtime_error(std::string("kv_offload_dir is not supported for ") + llm_arch_name(model.arch));
         }
+
+        elastic_init();
     }
 
     // init backends
@@ -1030,6 +1042,12 @@ void llama_context::sched_reserve() {
         return;
     }
 
+    // the memory tensors have no buffer while paged out: the scheduler would place them in the compute buffer
+    if (memory_is_paged()) {
+        LLAMA_LOG_WARN("%s: the memory is paged out, the reserve is deferred until it is restored\n", __func__);
+        return;
+    }
+
     sched_need_reserve = false;
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
@@ -1078,20 +1096,29 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: worst-case: n_tokens = %d, n_seqs = %d, n_outputs = %d\n", __func__, n_tokens, n_seqs, n_outputs);
 
     // auto flash attention is resolved only in the first reserve, before anything is stored in the memory
-    const bool fa_auto_disabled = resolve_fused_ops(mctx.get(), n_seqs);
+    bool fa_auto_disabled = false;
+    {
+        llama_memory_elastic_reserve elastic_scope(elastic.get());
+        fa_auto_disabled = resolve_fused_ops(mctx.get(), n_seqs);
+    }
 
     // the memory was created before auto flash attention was resolved, with V laid out for flash attention;
     // without it that layout costs a full V transpose per layer and token, so recreate the (still empty) memory
     if (fa_auto_disabled && memory) {
         LLAMA_LOG_INFO("%s: flash attention disabled, recreating the memory with transposed V\n", __func__);
         mctx.reset();
+        elastic.reset(); // before the caches it points at
         memory.reset();
         memory.reset(model.create_memory(params_mem, cparams));
+        elastic_init();
         mctx = memory->init_full();
         if (!mctx) {
             throw std::runtime_error("failed to initialize memory module");
         }
     }
+
+    // the worst-case graphs are reserved for the maximum elastic capacity, so a growth needs no new reserve
+    llama_memory_elastic_reserve elastic_scope(elastic.get());
 
     // only the recreate above uses the memory parameters
     params_mem.mem_other = nullptr;
@@ -1358,6 +1385,8 @@ bool llama_context::memory_update(bool optimize) {
 
     // if the memory module did any computation, we have to reserve a new worst-case graph
     {
+        llama_memory_elastic_reserve elastic_scope(elastic.get());
+
         const auto mctx = memory->init_full();
         if (!mctx) {
             throw std::runtime_error("failed to initialize memory context");
@@ -2258,6 +2287,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    if (memory_is_paged()) {
+        LLAMA_LOG_ERROR("%s: the memory is paged out, call llama_memory_page_in first\n", __func__);
+        return -1;
+    }
+
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2526,6 +2560,16 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    if (memory_is_paged()) {
+        LLAMA_LOG_ERROR("%s: the memory is paged out, call llama_memory_page_in first\n", __func__);
+        return -1;
+    }
+
+    if (elastic && !elastic->consistent() && !elastic->repair()) {
+        LLAMA_LOG_ERROR("%s: a failed elastic KV resize left the layer buffers in different sizes\n", __func__);
+        return -2;
+    }
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2661,6 +2705,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     sched_reserve();
 
     bool did_optimize = false;
+    bool did_grow     = false;
 
     // handle any pending shifts/copies
     memory_update(false);
@@ -2685,6 +2730,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
                 {
+                    // elastic capacity: make room for the batch, then try again
+                    if (elastic && !did_grow) {
+                        did_grow = true;
+
+                        if (elastic_grow_for_batch(balloc->get_n_tokens())) {
+                            continue;
+                        }
+                    }
+
                     if (!did_optimize) {
                         did_optimize = true;
 
@@ -4563,6 +4617,12 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
 }
 
 size_t llama_context::state_read_data(llama_io_read_i & io) {
+    if (memory_is_paged()) {
+        throw std::runtime_error("the memory is paged out, call llama_memory_page_in first");
+    }
+
+    elastic_check();
+
     LLAMA_LOG_DEBUG("%s: reading state\n", __func__);
 
     // read model info
@@ -4589,6 +4649,12 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 }
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (memory_is_paged()) {
+        throw std::runtime_error("the memory is paged out, call llama_memory_page_in first");
+    }
+
+    elastic_check();
+
     if (memory) {
         memory->state_write(io, seq_id, flags);
     }
@@ -4597,6 +4663,12 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (memory_is_paged()) {
+        throw std::runtime_error("the memory is paged out, call llama_memory_page_in first");
+    }
+
+    elastic_check();
+
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
@@ -5352,12 +5424,216 @@ uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
     return static_cast<uint32_t>(ctx->get_sampled_probs_count(i));
 }
 
+//
+// memory paging
+//
+
+int32_t llama_context::memory_page_out(const llama_memory_page_params & params, llama_memory_page_stats * stats) {
+    if (!memory) {
+        LLAMA_LOG_ERROR("%s: the context has no memory\n", __func__);
+        return -1;
+    }
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        LLAMA_LOG_ERROR("%s: paging is not supported with split mode tensor\n", __func__);
+        return -1;
+    }
+    if (memory->n_layers_in_file() > 0) {
+        LLAMA_LOG_WARN("%s: LLAMA_KV_PAGING: --kv-offload-dir is not supported\n", __func__);
+        return -1;
+    }
+
+    // no graph may still use the buffers
+    synchronize();
+
+    if (!pager) {
+        pager = std::make_unique<llama_memory_pager>();
+    }
+
+    const bool was_paged = pager->is_paged();
+
+    const int32_t res = pager->page_out(*memory, params, stats);
+
+    if (!was_paged && pager->is_paged()) {
+        // the graphs point at tensors without data until the memory is restored
+        for (auto & r : gf_res_prev) {
+            r->reset();
+        }
+        gf_res_prev_active = nullptr;
+    }
+
+    return res;
+}
+
+int32_t llama_context::memory_page_in(llama_memory_page_stats * stats) {
+    if (!pager) {
+        if (stats) {
+            *stats = {};
+        }
+        return 0;
+    }
+
+    const int32_t res = pager->page_in(stats);
+
+    // the restored buffers are new allocations: build the graphs again
+    for (auto & r : gf_res_prev) {
+        r->reset();
+    }
+    gf_res_prev_active = nullptr;
+
+    return res;
+}
+
+bool llama_context::memory_is_paged() const {
+    return pager && pager->is_paged();
+}
+
+//
+// elastic KV capacity
+//
+
+void llama_context::elastic_init() {
+    elastic.reset();
+
+    if (!memory || !llama_memory_elastic::requested() || model.no_alloc() || cparams.ctx_other != nullptr) {
+        return;
+    }
+
+    elastic = std::make_unique<llama_memory_elastic>(*memory, llama_memory_elastic::chunk_from_env(),
+            llama_memory_elastic::min_free_from_env(), [this]() { elastic_before_resize(); });
+    if (!elastic->enabled()) {
+        LLAMA_LOG_WARN("%s: LLAMA_KV_ELASTIC: the memory of this model has no elastic cache, the KV cache has the full size\n", __func__);
+        elastic.reset();
+    }
+}
+
+void llama_context::elastic_before_resize() {
+    // the stats of synchronize() belong to the batch being decoded, so only wait for the backends here
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+
+    // the graphs point at the old buffers
+    for (auto & r : gf_res_prev) {
+        r->reset();
+    }
+    gf_res_prev_active = nullptr;
+}
+
+bool llama_context::elastic_grow_for_batch(uint32_t n_tokens) {
+    llama_memory_elastic_info info;
+    elastic->get_info(info);
+
+    // the batch cannot use more cells than this, so a capacity of this size is not why it failed
+    const uint64_t n_need = (uint64_t) info.n_cells_used + n_tokens;
+    if (n_need <= info.n_cells || info.n_cells >= info.n_cells_max) {
+        return false;
+    }
+
+    return elastic->grow((uint32_t) std::min<uint64_t>(n_need, info.n_cells_max));
+}
+
+void llama_context::elastic_check() {
+    if (elastic && !elastic->consistent() && !elastic->repair()) {
+        throw std::runtime_error("a failed elastic KV resize left the layer buffers in different sizes");
+    }
+}
+
+bool llama_context::memory_elastic_get(llama_memory_elastic_info & info) const {
+    if (!elastic) {
+        info = {};
+        return false;
+    }
+
+    elastic->get_info(info);
+
+    return true;
+}
+
+int32_t llama_context::memory_elastic_shrink(bool force) {
+    if (!elastic) {
+        return 0;
+    }
+
+    // the tensors have no buffers to resize
+    if (memory_is_paged()) {
+        return 1;
+    }
+
+    if (!elastic->consistent() && !elastic->repair()) {
+        return -1;
+    }
+
+    return elastic->shrink(force);
+}
+
+void llama_context::memory_elastic_set_min_free(size_t bytes) {
+    if (elastic) {
+        elastic->set_min_free(bytes);
+    }
+}
+
+llama_memory_page_params llama_memory_page_default_params(void) {
+    llama_memory_page_params res = {
+        /*.bytes_needed     =*/ 0,
+        /*.spill_dir        =*/ nullptr,
+        /*.spill_all        =*/ false,
+        /*.debug_fail_after =*/ -1,
+    };
+    return res;
+}
+
+int32_t llama_memory_page_out(llama_context * ctx, const llama_memory_page_params * params, llama_memory_page_stats * stats) {
+    const llama_memory_page_params p = params ? *params : llama_memory_page_default_params();
+    try {
+        return ctx->memory_page_out(p, stats);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        return ctx->memory_is_paged() ? -2 : -1;
+    }
+}
+
+int32_t llama_memory_page_in(llama_context * ctx, llama_memory_page_stats * stats) {
+    try {
+        return ctx->memory_page_in(stats);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        return -1;
+    }
+}
+
+bool llama_memory_is_paged(const llama_context * ctx) {
+    return ctx->memory_is_paged();
+}
+
+bool llama_memory_elastic_get(llama_context * ctx, llama_memory_elastic_info * info) {
+    llama_memory_elastic_info tmp;
+    const bool res = ctx->memory_elastic_get(tmp);
+    if (info) {
+        *info = tmp;
+    }
+    return res;
+}
+
+int32_t llama_memory_elastic_shrink(llama_context * ctx, bool force) {
+    try {
+        return ctx->memory_elastic_shrink(force);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        return -1;
+    }
+}
+
+void llama_memory_elastic_set_min_free(llama_context * ctx, size_t bytes) {
+    ctx->memory_elastic_set_min_free(bytes);
+}
+
 struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,
         uint32_t n_tokens,
         uint32_t n_seqs,
         uint32_t n_outputs) {
     auto memory = ctx->get_memory();
+    llama_memory_elastic_reserve elastic_scope(ctx->get_elastic());
     llama_memory_context_ptr mctx;
     if (memory) {
         mctx = memory->init_full();

@@ -228,6 +228,58 @@ MTMD_API int32_t mtmd_helper_decode_image_chunk(mtmd_context * ctx,
                                                 void * user_data);
 
 //
+// transient vision (experimental, opt-in)
+//
+// Keeps the projector out of memory between encodes: its weights are loaded only to encode media. Before the load,
+// the memory of the LLM context is paged out as far as the projector needs (llama_memory_page_out: first the unused
+// KV tail, then live blocks to spill_dir); after the encode the projector is freed and the memory is restored, so
+// no prompt is processed again. Tokenize with a metadata-only context (mtmd_init_from_file_meta) of the same file and
+// the same mparams: its chunks are the ones the full context encodes, and it serves mtmd_helper_decode_image_chunk().
+// Not thread-safe: acquire, encode, copy the embeddings and release on the thread that decodes with lctx, with no
+// decode, state save or state load in between.
+//
+
+typedef struct mtmd_helper_transient mtmd_helper_transient;
+
+struct mtmd_helper_transient_params {
+    const char *               mmproj_path;
+    struct mtmd_context_params mparams;      // of the full context; the pointers it holds may die after init
+    const char *               spill_dir;    // local directory for spilled KV blocks; NULL or "": the unused KV tail only
+    size_t                     margin_bytes; // kept free on top of the projector estimate
+
+    // optional: the memory a new allocation on dev can use; NULL: mtmd_helper_memory_available(dev)
+    size_t (*mem_available)(ggml_backend_dev_t dev, void * user_data);
+    void *                     mem_available_user_data;
+};
+
+MTMD_API struct mtmd_helper_transient_params mtmd_helper_transient_params_default(void);
+
+// measures the projector without allocating anything; returns NULL on failure
+MTMD_API mtmd_helper_transient * mtmd_helper_transient_init(const struct llama_model * model,
+                                                            struct llama_context * lctx,
+                                                            const struct mtmd_helper_transient_params * params);
+
+// releases first if needed
+MTMD_API void mtmd_helper_transient_free(mtmd_helper_transient * tv);
+
+// pages the LLM memory out as far as needed and loads the projector, owned by tv until the release
+// returns NULL on failure (not enough memory even with the LLM memory paged out, or a load error), with the
+// LLM memory restored
+MTMD_API mtmd_context * mtmd_helper_transient_acquire(mtmd_helper_transient * tv);
+
+// frees the projector and restores the LLM memory
+// returns 0 on success, -1 if the memory could not be restored: it stays paged out with its data safe, decodes fail
+// until a later release succeeds
+MTMD_API int32_t mtmd_helper_transient_release(mtmd_helper_transient * tv);
+
+// projector estimate + margin
+MTMD_API size_t mtmd_helper_transient_bytes_needed(const mtmd_helper_transient * tv);
+
+// memory a new allocation on dev can use: the free memory the device reports and, on Linux, at most MemAvailable,
+// because unified-memory boards have one pool for CPU and GPU; dev NULL: host memory only
+MTMD_API size_t mtmd_helper_memory_available(ggml_backend_dev_t dev);
+
+//
 // video input helpers (requires ffmpeg/ffprobe installed on the system, or a mtmd_helper_video_decoder)
 // the notion of video only exists at the helper level, it is not visible to the core mtmd library
 //

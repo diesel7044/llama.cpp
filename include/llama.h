@@ -863,6 +863,101 @@ extern "C" {
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
     //
+    // Memory paging (experimental, opt-in)
+    //
+    // Releases the device memory of the context's memory module (attention KV cache, indexer cache,
+    // recurrent state) so another model (f.ex. a vision encoder) can use it, then restores it without
+    // a new prefill. The metadata (cells, positions, sequences) stays in host memory. First the unused
+    // tail of each buffer is released, the live part is kept in a smaller buffer on the same device.
+    // Only if that is not enough, live blocks are written to a file on local disk and released.
+    // Set LLAMA_KV_PAGING=1 before the context is created to give each KV layer its own buffer; without
+    // it a whole cache is one block and a tail release needs the live part twice for a short time.
+    // While the memory is paged out, decode, encode and state save/load fail. Only the hybrid
+    // (attention + recurrent, with or without indexer), plain KV and recurrent memory types support it.
+
+    struct llama_memory_page_params {
+        // device bytes to release; 0: release the unused tails only; SIZE_MAX: release all that is possible
+        size_t bytes_needed;
+
+        // directory on a local disk for spilled blocks; NULL or "": never spill
+        // the file is unlinked at once, so no data stays on disk after a crash
+        const char * spill_dir;
+
+        // test only: spill every block, even when the tail release is enough
+        bool spill_all;
+
+        // test only: fail after this many block operations; -1: never
+        int32_t debug_fail_after;
+    };
+
+    struct llama_memory_page_stats {
+        size_t  bytes_resident_before; // device bytes of the memory buffers before the call
+        size_t  bytes_resident_after;  // device bytes of the memory buffers after the call
+        size_t  bytes_live;            // bytes with live data in all blocks
+        size_t  bytes_spilled;         // bytes on disk after the call
+        int32_t n_units;               // blocks
+        int32_t n_compact;             // blocks kept on the device without their unused tail
+        int32_t n_spilled;             // blocks on disk
+        double  t_ms;                  // time of the call
+    };
+
+    LLAMA_API struct llama_memory_page_params llama_memory_page_default_params(void);
+
+    // returns 0 on success
+    //          1 if bytes_needed cannot be released (nothing is changed)
+    //         -1 on error (all changes of this call are undone)
+    //         -2 on error with an incomplete undo (data is safe, the memory stays paged out: call llama_memory_page_in)
+    // a second call while paged out releases more
+    LLAMA_API int32_t llama_memory_page_out(
+            struct llama_context * ctx,
+            const struct llama_memory_page_params * params,
+            struct llama_memory_page_stats * stats);
+
+    // restores all released blocks
+    // returns 0 on success, -1 on error (the blocks that are not restored stay paged out, the call can be repeated)
+    LLAMA_API int32_t llama_memory_page_in(
+            struct llama_context * ctx,
+            struct llama_memory_page_stats * stats);
+
+    LLAMA_API bool llama_memory_is_paged(const struct llama_context * ctx);
+
+    //
+    // Elastic KV capacity (experimental, opt-in)
+    //
+    // With LLAMA_KV_ELASTIC=1 and LLAMA_KV_PAGING=1 in the environment when the context is created, the attention
+    // KV cache (and the indexer cache) hold only a part of the context: n_cells of n_cells_max cells per stream.
+    // A decode that needs more cells grows the capacity in chunks (LLAMA_KV_ELASTIC_CHUNK cells, default 8192)
+    // if the free memory stays at or above min_free after the growth (LLAMA_KV_ELASTIC_MIN_FREE_MIB, default 512);
+    // else it fails like a full cache (llama_decode returns 1). llama_n_ctx() stays the configured maximum.
+    // Free memory is MemAvailable on Linux, else the free memory of the device of the KV buffers.
+    // LLAMA_KV_ELASTIC_MIN_FREE_FILE can name a file with the threshold in MiB: while it holds a valid number, it
+    // replaces min_free; it is read at each growth and each shrink, so the threshold can change at run time.
+
+    struct llama_memory_elastic_info {
+        uint32_t n_cells;        // cells per stream that the buffers hold now
+        uint32_t n_cells_max;    // cells per stream at most (the configured context of a sequence)
+        uint32_t n_cells_min;    // a shrink stops here
+        uint32_t n_cells_used;   // used cells of the fullest stream
+        uint32_t n_cells_fit;    // cells per stream the buffers can reach now with the free memory, >= n_cells
+        uint32_t n_chunk;        // growth step in cells
+        size_t   bytes;          // device bytes of the elastic buffers
+        size_t   bytes_per_cell; // device bytes of one cell in all streams and layers
+        size_t   bytes_free;     // free memory now
+        size_t   bytes_min_free; // the free memory a growth keeps
+    };
+
+    // returns false if the context has no elastic memory
+    LLAMA_API bool llama_memory_elastic_get(struct llama_context * ctx, struct llama_memory_elastic_info * info);
+
+    // release the unused tail of the elastic buffers, down to max(used cells + one chunk, n_cells_min)
+    // force: shrink now; else only if the free memory is below min_free
+    // returns 0 on success or if there was nothing to do, 1 if the memory is paged out, -1 on error
+    LLAMA_API int32_t llama_memory_elastic_shrink(struct llama_context * ctx, bool force);
+
+    // replace LLAMA_KV_ELASTIC_MIN_FREE_MIB for this context; a valid LLAMA_KV_ELASTIC_MIN_FREE_FILE takes precedence
+    LLAMA_API void llama_memory_elastic_set_min_free(struct llama_context * ctx, size_t bytes);
+
+    //
     // State / sessions
     //
 

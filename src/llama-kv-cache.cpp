@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-memory-pager.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -88,13 +89,19 @@ llama_kv_cache::llama_kv_cache(
                const char * name_tag,
                      bool   is_indexer,
                const char * mmap_dir,
-    const layer_filter_cb & filter_mmap) :
+    const layer_filter_cb & filter_mmap,
+                 uint32_t   kv_size_init) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
     v_cells(*v_cells_impl) {
+
+    // a cache that shares the cells or layers of an elastic cache would keep stale shapes after a resize
+    if (other && other->elastic) {
+        throw std::runtime_error("a context cannot share the memory of an elastic KV cache (LLAMA_KV_ELASTIC)");
+    }
 
     // shared cells view the source cache's K/V tensors, so the cell count
     // follows the source allocation: a fitted target can be smaller than the
@@ -140,6 +147,63 @@ llama_kv_cache::llama_kv_cache(
         return it->second.get();
     };
 
+    // opt-in paging: one context per layer, so that each layer is a buffer of its own that can be released alone
+    const bool page_split = llama_memory_pager::split_enabled();
+
+    // keep the K/V of the sparse attention layers in a file in mmap_dir, mapped to host memory
+    // a no-alloc load picks the same layers, so --fit sees them in host memory and reserves the same graphs
+    const char * file_dir = (other || mmap_dir == nullptr || mmap_dir[0] == '\0') ? nullptr : mmap_dir;
+    ggml_context_ptr ctx_file;
+
+    // elastic capacity: needs real per-layer buffers and cells of its own
+    if (kv_size_init > 0) {
+        const char * why = nullptr;
+        if (no_alloc) {
+            why = "no_alloc";
+        } else if (!page_split) {
+            why = "LLAMA_KV_PAGING=1 is not set";
+        } else if (other || share) {
+            why = "the cache shares the cells or layers of another cache";
+        } else if (swa_type != LLAMA_SWA_TYPE_NONE) {
+            why = "sliding window attention";
+        } else if (file_dir != nullptr) {
+            why = "kv_offload_dir";
+        } else if (v_trans && ggml_blck_size(type_v) != 1) {
+            why = "the transposed V cache is quantized";
+        }
+
+        if (why) {
+            if (!no_alloc) {
+                LLAMA_LOG_WARN("%s: LLAMA_KV_ELASTIC: %s, using the full size\n", __func__, why);
+            }
+        } else {
+            elastic  = true;
+            size_max = kv_size;
+            kv_size  = std::min(kv_size_init, kv_size);
+        }
+    }
+
+    if (!elastic) {
+        size_max = kv_size;
+    }
+
+    std::vector<std::pair<ggml_backend_buffer_type_t, ggml_context_ptr>> ctx_layers;
+
+    auto ctx_for_layer = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        ggml_init_params params = {
+            /*.mem_size   =*/ size_t(2u*(1 + n_stream)*ggml_tensor_overhead()),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+
+        ggml_context * ctx = ggml_init(params);
+        if (ctx) {
+            ctx_layers.emplace_back(buft, ctx);
+        }
+
+        return ctx;
+    };
+
     GGML_ASSERT(n_stream == 1 || n_stream == n_seq_max);
 
     v_heads.resize(n_stream);
@@ -169,11 +233,6 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const bool is_mla = hparams.is_mla();
-
-    // keep the K/V of the sparse attention layers in a file in mmap_dir, mapped to host memory
-    // a no-alloc load picks the same layers, so --fit sees them in host memory and reserves the same graphs
-    const char * file_dir = (other || mmap_dir == nullptr || mmap_dir[0] == '\0') ? nullptr : mmap_dir;
-    ggml_context_ptr ctx_file;
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -251,7 +310,7 @@ llama_kv_cache::llama_kv_cache(
             ctx = ctx_file.get();
             kv_file_layers.insert(il);
         } else {
-            ctx = ctx_for_buft(buft);
+            ctx = page_split ? ctx_for_layer(buft) : ctx_for_buft(buft);
         }
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for kv cache");
@@ -372,6 +431,31 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    if (!ctx_layers.empty()) {
+        size_t size = 0;
+        for (auto & [buft, ctx] : ctx_layers) {
+            ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+            size += ggml_backend_buffer_get_size(buf);
+        }
+
+        LLAMA_LOG_INFO("%s: KV buffer size = %8.2f MiB in %zu per-layer buffers (LLAMA_KV_PAGING)\n", __func__, size/1024.0/1024.0, ctx_layers.size());
+    }
+
+    if (elastic) {
+        // the resize code relies on one buffer per layer, in the order of the layers
+        GGML_ASSERT(ctxs_bufs.bufs.size() == layers.size());
+        for (size_t i = 0; i < layers.size(); ++i) {
+            bool found = false;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctxs_bufs.bufs[i].first.get()); t; t = ggml_get_next_tensor(ctxs_bufs.bufs[i].first.get(), t)) {
+                found = found || t == layers[i].k;
+            }
+            GGML_ASSERT(found);
+        }
+
+        LLAMA_LOG_INFO("%s: elastic capacity (LLAMA_KV_ELASTIC): %u of %u cells, %.2f KiB per cell\n", __func__,
+                kv_size, size_max, elastic_bytes_per_cell()/1024.0);
     }
 
     {
@@ -1388,6 +1472,10 @@ bool llama_kv_cache::get_can_shift() const {
 }
 
 uint32_t llama_kv_cache::get_size() const {
+    if (size_reserve > 0) {
+        return size_reserve;
+    }
+
     const auto & cells = v_cells[seq_to_stream[0]];
 
     return cells.size();
@@ -2599,6 +2687,339 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
     }
 }
 
+void llama_kv_cache::page_units(std::vector<llama_memory_page_unit> & res) {
+    for (size_t i = 0; i < ctxs_bufs.bufs.size(); ++i) {
+        // the file-backed K/V of --kv-offload-dir stay in host memory
+        if (kv_file && ggml_backend_buffer_get_base(ctxs_bufs.bufs[i].second.get()) == kv_file->addr) {
+            continue;
+        }
+
+        llama_memory_page_unit u;
+        u.bufs = &ctxs_bufs;
+        u.idx  = i;
+
+        // live data: the cells [0, used_max_p1) of each stream; a later graph reads no other cell unmasked
+        u.live_ranges = [this](const ggml_tensor * t, std::vector<llama_memory_page_range> & ranges) {
+            for (const auto & layer : layers) {
+                const bool is_k = t == layer.k;
+                const bool is_v = t == layer.v;
+                if (!is_k && !is_v) {
+                    continue;
+                }
+
+                GGML_ASSERT((uint32_t) t->ne[2] == n_stream);
+
+                // the transposed V cache keeps one row of kv_size cells per embedding dim, see get_v
+                const bool trans = is_v && v_trans;
+                if (trans && ggml_blck_size(t->type) != 1) {
+                    break;
+                }
+
+                for (uint32_t s = 0; s < n_stream; ++s) {
+                    const size_t used = v_cells[s].used_max_p1();
+                    if (used == 0) {
+                        continue;
+                    }
+                    if (!trans) {
+                        ranges.push_back({ s*t->nb[2], used*t->nb[1] });
+                    } else {
+                        const size_t esz = ggml_type_size(t->type);
+                        for (int64_t d = 0; d < t->ne[0]; ++d) {
+                            ranges.push_back({ s*t->nb[2] + (size_t) d*t->ne[1]*esz, used*esz });
+                        }
+                    }
+                }
+                return;
+            }
+
+            ranges.push_back({ 0, ggml_nbytes(t) });
+        };
+
+        res.push_back(std::move(u));
+    }
+}
+
+//
+// elastic capacity
+//
+
+static void llama_kv_elastic_set_shape(ggml_tensor * t, uint32_t n) {
+    t->ne[1] = n;
+    t->nb[2] = t->nb[1]*t->ne[1];
+    t->nb[3] = t->nb[2]*t->ne[2];
+}
+
+// a 2D view of stream s of t, as made by ggml_view_2d in the constructor
+static void llama_kv_elastic_set_view(ggml_tensor * view, const ggml_tensor * t, uint32_t s, uint32_t n) {
+    view->ne[1]     = n;
+    view->nb[2]     = view->nb[1]*view->ne[1];
+    view->nb[3]     = view->nb[2];
+    view->view_offs = s*t->nb[2];
+}
+
+void llama_kv_cache::elastic_caches(std::vector<llama_kv_cache *> & res) {
+    if (elastic) {
+        res.push_back(this);
+    }
+}
+
+size_t llama_kv_cache::elastic_bytes_per_cell() const {
+    size_t res = 0;
+    for (const auto & layer : layers) {
+        for (const ggml_tensor * t : { layer.k, layer.v }) {
+            if (t && t->ne[1] > 0) {
+                res += ggml_nbytes(t)/t->ne[1];
+            }
+        }
+    }
+    return res;
+}
+
+uint32_t llama_kv_cache::elastic_used() const {
+    uint32_t res = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        res = std::max(res, v_cells[s].get_used());
+    }
+    return res;
+}
+
+uint32_t llama_kv_cache::elastic_used_max_p1() const {
+    uint32_t res = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        res = std::max(res, v_cells[s].used_max_p1());
+    }
+    return res;
+}
+
+uint32_t llama_kv_cache::elastic_buf_size(size_t i) const {
+    return (uint32_t) layers[i].k->ne[1];
+}
+
+bool llama_kv_cache::elastic_consistent() const {
+    const uint32_t n = v_cells[0].size();
+    for (const auto & layer : layers) {
+        for (const ggml_tensor * t : { layer.k, layer.v }) {
+            if (t && (uint32_t) t->ne[1] != n) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void llama_kv_cache::elastic_reserve(bool full) {
+    if (!elastic) {
+        return;
+    }
+
+    GGML_ASSERT(full == (size_reserve == 0));
+
+    // the shapes return to the size of each buffer, which can differ from the cell count after a failed resize
+    if (full) {
+        size_reserve_layers.resize(layers.size());
+        for (size_t i = 0; i < layers.size(); ++i) {
+            size_reserve_layers[i] = elastic_buf_size(i);
+        }
+    }
+
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const uint32_t n = full ? size_max : size_reserve_layers[i];
+        for (ggml_tensor * t : { layers[i].k, layers[i].v }) {
+            if (t) {
+                llama_kv_elastic_set_shape(t, n);
+            }
+        }
+    }
+
+    size_reserve = full ? size_max : 0;
+}
+
+bool llama_kv_cache::elastic_resize_buf(size_t i, uint32_t n) {
+    auto & layer = layers[i];
+    auto & pr    = ctxs_bufs.bufs[i];
+
+    ggml_context          * ctx     = pr.first.get();
+    ggml_backend_buffer_t   buf_old = pr.second.get();
+
+    struct tensor_state {
+        ggml_tensor *         t;
+        void *                data;
+        ggml_backend_buffer_t buffer;
+        void *                extra;
+        int64_t               ne1;
+        size_t                nb[GGML_MAX_DIMS];
+        size_t                view_offs;
+    };
+
+    std::vector<tensor_state> saved;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->data == nullptr || t->buffer == nullptr) {
+            LLAMA_LOG_ERROR("%s: tensor %s has no buffer (paged out?)\n", __func__, t->name);
+            return false;
+        }
+        saved.push_back({ t, t->data, t->buffer, t->extra, t->ne[1], { t->nb[0], t->nb[1], t->nb[2], t->nb[3] }, t->view_offs });
+    }
+
+    auto restore = [&]() {
+        for (const auto & st : saved) {
+            st.t->data      = st.data;
+            st.t->buffer    = st.buffer;
+            st.t->extra     = st.extra;
+            st.t->ne[1]     = st.ne1;
+            st.t->view_offs = st.view_offs;
+            memcpy(st.t->nb, st.nb, sizeof(st.nb));
+        }
+    };
+
+    for (const auto & st : saved) {
+        st.t->data   = nullptr;
+        st.t->buffer = nullptr;
+        st.t->extra  = nullptr;
+    }
+
+    for (ggml_tensor * t : { layer.k, layer.v }) {
+        if (t) {
+            llama_kv_elastic_set_shape(t, n);
+        }
+    }
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        if (layer.k_stream[s]) {
+            llama_kv_elastic_set_view(layer.k_stream[s], layer.k, s, n);
+        }
+        if (layer.v_stream[s]) {
+            llama_kv_elastic_set_view(layer.v_stream[s], layer.v, s, n);
+        }
+    }
+
+    ggml_backend_buffer_t buf_new = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_buffer_get_type(buf_old));
+    if (buf_new == nullptr) {
+        restore();
+        LLAMA_LOG_WARN("%s: cannot allocate the buffer of layer %u for %u cells\n", __func__, layer.il, n);
+        return false;
+    }
+
+    // as at creation: no NaNs in the padding and in the unused cells
+    ggml_backend_buffer_clear(buf_new, 0);
+
+    // the live cells of each stream, from the old geometry to the new one
+    std::vector<std::pair<const tensor_state *, ggml_tensor *>> pairs;
+    for (ggml_tensor * t : { layer.k, layer.v }) {
+        if (!t) {
+            continue;
+        }
+        for (const auto & st : saved) {
+            if (st.t == t) {
+                pairs.emplace_back(&st, t);
+            }
+        }
+    }
+
+    size_t n_ranges = 0;
+    for (const auto & [st, t] : pairs) {
+        const bool trans = t == layer.v && v_trans;
+        n_ranges += n_stream*(trans ? t->ne[0] : 1);
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ std::max<size_t>(1, 2*n_ranges)*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_cpy(ggml_init(params));
+    GGML_ASSERT(ctx_cpy);
+
+    std::vector<const ggml_tensor *> srcs;
+    std::vector<ggml_tensor *>       dsts;
+
+    auto add_copy = [&](ggml_backend_buffer_t b_src, uint8_t * p_src, ggml_backend_buffer_t b_dst, uint8_t * p_dst, size_t size) {
+        ggml_tensor * ts = ggml_new_tensor_1d(ctx_cpy.get(), GGML_TYPE_I8, (int64_t) size);
+        ggml_tensor * td = ggml_new_tensor_1d(ctx_cpy.get(), GGML_TYPE_I8, (int64_t) size);
+        GGML_ASSERT(ggml_backend_tensor_alloc(b_src, ts, p_src) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(ggml_backend_tensor_alloc(b_dst, td, p_dst) == GGML_STATUS_SUCCESS);
+        srcs.push_back(ts);
+        dsts.push_back(td);
+    };
+
+    for (const auto & [st, t] : pairs) {
+        const bool   trans  = t == layer.v && v_trans;
+        const size_t esz    = ggml_type_size(t->type);
+        const size_t nb2_old = st->nb[2];
+
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            const size_t used = std::min<size_t>({ (size_t) v_cells[s].used_max_p1(), (size_t) n, (size_t) st->ne1 });
+            if (used == 0) {
+                continue;
+            }
+
+            uint8_t * p_src = (uint8_t *) st->data + s*nb2_old;
+            uint8_t * p_dst = (uint8_t *) t->data  + s*t->nb[2];
+
+            if (!trans) {
+                add_copy(st->buffer, p_src, t->buffer, p_dst, used*t->nb[1]);
+            } else {
+                // one row of cells per embedding element, see get_v
+                for (int64_t d = 0; d < t->ne[0]; ++d) {
+                    add_copy(st->buffer, p_src + (size_t) d*st->ne1*esz, t->buffer, p_dst + (size_t) d*n*esz, used*esz);
+                }
+            }
+        }
+    }
+
+    ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), srcs.size());
+
+    // frees the old buffer
+    pr.second.reset(buf_new);
+
+    return true;
+}
+
+bool llama_kv_cache::elastic_resize(uint32_t n) {
+    GGML_ASSERT(elastic && size_reserve == 0);
+    GGML_ASSERT(n > 0 && n <= size_max);
+
+    if (elastic_used_max_p1() > n) {
+        LLAMA_LOG_ERROR("%s: cells up to %u are used, the capacity cannot be %u\n", __func__, elastic_used_max_p1(), n);
+        return false;
+    }
+
+    const uint32_t n_old = v_cells[0].size();
+
+    std::vector<size_t> done;
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (elastic_buf_size(i) == n) {
+            continue;
+        }
+        if (!elastic_resize_buf(i, n)) {
+            bool undone = true;
+            for (auto it = done.rbegin(); it != done.rend(); ++it) {
+                undone = elastic_resize_buf(*it, n_old) && undone;
+            }
+            if (!undone) {
+                LLAMA_LOG_ERROR("%s: the layer buffers could not be restored to %u cells, decoding is refused until a resize succeeds\n", __func__, n_old);
+            }
+            return false;
+        }
+        done.push_back(i);
+    }
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        v_cells[s].resize_keep(n);
+        if (v_heads[s] >= n) {
+            v_heads[s] = 0;
+        }
+    }
+
+    return true;
+}
+
+bool llama_kv_cache::elastic_grow_for(uint32_t strm, uint32_t n_need) {
+    const uint32_t n = v_cells[strm].get_used() + n_need;
+    if (n <= v_cells[strm].size()) {
+        return true;
+    }
+    return elastic_grow_cb && elastic_grow_cb(std::min(n, size_max));
+}
+
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
 }
@@ -2817,12 +3238,18 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
     if (dest_seq_id != -1) {
         // single sequence
-        if (cell_count > cells.size()) {
+        if (cell_count > (elastic ? size_max : cells.size())) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
             return false;
         }
 
         seq_rm(dest_seq_id, -1, -1);
+
+        // a mirrored cache was resized with the cache it mirrors
+        if (elastic && !sinfo_in && !elastic_grow_for(strm, cell_count)) {
+            LLAMA_LOG_ERROR("%s: cannot grow the elastic capacity for %u cells\n", __func__, cell_count);
+            return false;
+        }
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 
@@ -2932,6 +3359,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         }
     } else {
         // whole KV cache restore
+
+        if (elastic && !sinfo_in && cell_count <= size_max && !elastic_grow_for(strm, cell_count)) {
+            LLAMA_LOG_ERROR("%s: cannot grow the elastic capacity for %u cells\n", __func__, cell_count);
+            return false;
+        }
 
         if (cell_count > cells.size()) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);

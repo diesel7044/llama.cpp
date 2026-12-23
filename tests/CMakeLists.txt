@@ -250,6 +250,48 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     set_tests_properties(test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-kv-models)
 endif()
 
+# opt-in memory paging: random hybrid-with-indexer (qwen4exp), hybrid (qwen35) and plain KV (llama) models
+llama_build(test-memory-paging.cpp)
+set(PAGING_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-paging")
+file(MAKE_DIRECTORY "${PAGING_MODEL_DIR}")
+llama_test(test-llama-archs NAME test-generate-paging-models LABEL "main behavior backend"
+    ARGS -a "^(qwen4exp|qwen35|llama)$" -s 1 -o "${PAGING_MODEL_DIR}")
+set_tests_properties(test-generate-paging-models PROPERTIES FIXTURES_SETUP paging-models)
+foreach(PAGING_SPLIT "" "--split")
+    if (PAGING_SPLIT STREQUAL "")
+        set(PAGING_NAME test-memory-paging)
+    else()
+        set(PAGING_NAME test-memory-paging-split)
+    endif()
+    llama_test(test-memory-paging NAME ${PAGING_NAME} LABEL "main behavior backend"
+        ARGS -m "${PAGING_MODEL_DIR}/qwen4exp-moe.gguf" -m "${PAGING_MODEL_DIR}/qwen35-dense.gguf" -m "${PAGING_MODEL_DIR}/llama-dense.gguf" ${PAGING_SPLIT})
+    set_tests_properties(${PAGING_NAME} PROPERTIES FIXTURES_REQUIRED paging-models)
+endforeach()
+# Q4_0 K/V (and indexer) as on the BC-250, per-layer buffers
+llama_test(test-memory-paging NAME test-memory-paging-q4 LABEL "main behavior backend"
+    ARGS -m "${PAGING_MODEL_DIR}/qwen4exp-moe.gguf" -m "${PAGING_MODEL_DIR}/qwen35-dense.gguf" -m "${PAGING_MODEL_DIR}/llama-dense.gguf" --split --kv-type q4_0)
+set_tests_properties(test-memory-paging-q4 PROPERTIES FIXTURES_REQUIRED paging-models)
+
+# transient vision: metadata-only projector context, projector loaded only to encode with the KV paged out
+llama_build(test-transient-vision.cpp LINK mtmd llama-common)
+foreach(TV_KV f16 q4_0)
+    llama_test(test-transient-vision NAME test-transient-vision-${TV_KV} LABEL "main behavior backend"
+        ARGS -m "${PAGING_MODEL_DIR}/qwen4exp-moe.gguf" -m "${PAGING_MODEL_DIR}/llama-dense.gguf" --kv-type ${TV_KV})
+    set_tests_properties(test-transient-vision-${TV_KV} PROPERTIES FIXTURES_REQUIRED paging-models)
+endforeach()
+
+# elastic KV capacity: grows and shrinks of the per-layer buffers, compared with a context of the full size
+llama_build(test-kv-elastic.cpp)
+foreach(ELASTIC_KV f16 q4_0)
+    llama_test(test-kv-elastic NAME test-kv-elastic-${ELASTIC_KV} LABEL "main behavior backend"
+        ARGS -m "${PAGING_MODEL_DIR}/qwen4exp-moe.gguf" -m "${PAGING_MODEL_DIR}/qwen35-dense.gguf" -m "${PAGING_MODEL_DIR}/llama-dense.gguf" --kv-type ${ELASTIC_KV})
+    set_tests_properties(test-kv-elastic-${ELASTIC_KV} PROPERTIES FIXTURES_REQUIRED paging-models)
+endforeach()
+# flash attention off: the V cache is transposed and the resize copies it row by row
+llama_test(test-kv-elastic NAME test-kv-elastic-f16-fa-off LABEL "main behavior backend"
+    ARGS -m "${PAGING_MODEL_DIR}/qwen4exp-moe.gguf" -m "${PAGING_MODEL_DIR}/qwen35-dense.gguf" -m "${PAGING_MODEL_DIR}/llama-dense.gguf" --kv-type f16 --fa off)
+set_tests_properties(test-kv-elastic-f16-fa-off PROPERTIES FIXTURES_REQUIRED paging-models)
+
 set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
 file(MAKE_DIRECTORY "${MODEL_DIR}")
 

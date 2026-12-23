@@ -935,6 +935,16 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
     state_write_data(io, cell_ranges_data);
 }
 
+void llama_memory_recurrent::page_units(std::vector<llama_memory_page_unit> & res) {
+    // the states are small next to a long KV cache: keep each buffer whole
+    for (size_t i = 0; i < ctxs_bufs.bufs.size(); ++i) {
+        llama_memory_page_unit u;
+        u.bufs = &ctxs_bufs;
+        u.idx  = i;
+        res.push_back(std::move(u));
+    }
+}
+
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     GGML_UNUSED(flags);
 

@@ -19,6 +19,8 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+class llama_memory_pager;
+class llama_memory_elastic;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -80,6 +82,18 @@ struct llama_context {
 
     // return true if the memory was updated
     bool memory_update(bool optimize);
+
+    // opt-in memory paging, see llama_memory_page_out
+    int32_t memory_page_out(const llama_memory_page_params & params, llama_memory_page_stats * stats);
+    int32_t memory_page_in(llama_memory_page_stats * stats);
+    bool    memory_is_paged() const;
+
+    // opt-in elastic KV capacity, see llama_memory_elastic_get
+    bool    memory_elastic_get(llama_memory_elastic_info & info) const;
+    int32_t memory_elastic_shrink(bool force);
+    void    memory_elastic_set_min_free(size_t bytes);
+
+    llama_memory_elastic * get_elastic() const { return elastic.get(); }
 
     enum llama_pooling_type pooling_type() const;
 
@@ -370,6 +384,24 @@ private:
     llama_memory_ptr memory;
     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_moe_cache_ptr moe_cache;
+
+    // null until the memory is paged out for the first time
+    std::unique_ptr<llama_memory_pager> pager;
+
+    // null unless LLAMA_KV_ELASTIC is set and the memory has an elastic cache; destroyed before the memory
+    std::unique_ptr<llama_memory_elastic> elastic;
+
+    // opt-in elastic KV capacity: create the controller if the memory has elastic caches
+    void elastic_init();
+
+    // no graph may use the KV buffers after this; called before an elastic resize
+    void elastic_before_resize();
+
+    // grow the elastic capacity for a batch of n_tokens; false if the capacity did not change
+    bool elastic_grow_for_batch(uint32_t n_tokens);
+
+    // throws if a failed resize left the elastic buffers in different shapes and they cannot be repaired
+    void elastic_check();
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

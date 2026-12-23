@@ -10,6 +10,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 
+#include <cstdlib>
 #include <vector>
 #include <limits.h>
 #include <cinttypes>
@@ -106,6 +107,12 @@ struct mtmd_cli_context {
 
     common_debug_cb_user_data cb_data;
 
+    // transient vision (env MTMD_TRANSIENT_VISION=1): ctx_vision is metadata only (tokenizes, cannot encode); the
+    // projector is loaded only to encode the media of a message, with the LLM memory paged out as far as it needs
+    // (unused KV tail first, then live blocks to LLAMA_KV_SPILL_DIR), then freed and the memory restored
+    bool                    transient = false;
+    mtmd_helper_transient * tv        = nullptr;
+
     mtmd_cli_context(common_params & params) : llama_init(common_init_from_params(params)) {
         model = llama_init->model();
         lctx = llama_init->context();
@@ -118,9 +125,18 @@ struct mtmd_cli_context {
         batch = common_batch(lctx); // batch for next token generation
         n_batch = params.n_batch;
 
+        {
+            const char * env = std::getenv("MTMD_TRANSIENT_VISION");
+            transient = env != nullptr && std::atoi(env) != 0;
+        }
+
         init_vision_context(params);
 
         mtmd_cap = mtmd_helper_get_capabilities(model, ctx_vision.get());
+        if (transient && (mtmd_cap.audio || mtmd_cap.audio_stream || mtmd_cap.audio_duplex || mtmd_cap.audio_gen)) {
+            LOG_ERR("transient vision supports projectors without audio only\n");
+            exit(1);
+        }
         if (mtmd_cap.audio_duplex) {
             LOG_ERR("Full duplex models only run in llama-server, see the /v1/realtime endpoint\n");
             exit(1);
@@ -154,6 +170,8 @@ struct mtmd_cli_context {
     }
 
     ~mtmd_cli_context() {
+        // before the LLM context it pages
+        mtmd_helper_transient_free(tv);
         common_sampler_free(smpl);
     }
 
@@ -183,7 +201,27 @@ struct mtmd_cli_context {
             mparams.cb_eval_user_data = &cb_data;
             mparams.cb_eval = common_debug_cb_eval;
         }
-        ctx_vision.reset(mtmd_init_from_file(mmproj_path, model, mparams));
+        if (transient) {
+            // the same parameters for both contexts, so that the chunks of one are the chunks of the other
+            mtmd_context_params mparams_meta = mparams;
+            mparams_meta.warmup = false;
+            ctx_vision.reset(mtmd_init_from_file_meta(mmproj_path, model, mparams_meta));
+
+            mtmd_helper_transient_params tparams = mtmd_helper_transient_params_default();
+            tparams.mmproj_path = mmproj_path;
+            tparams.mparams     = mparams;
+            tparams.spill_dir   = std::getenv("LLAMA_KV_SPILL_DIR");
+            if (const char * env = std::getenv("MTMD_VISION_MARGIN_MIB")) {
+                tparams.margin_bytes = (size_t) (std::max(0.0, std::atof(env))*1024*1024);
+            }
+            tv = ctx_vision ? mtmd_helper_transient_init(model, lctx, &tparams) : nullptr;
+            if (!tv) {
+                LOG_ERR("Failed to set up transient vision for %s\n", mmproj_path);
+                exit(1);
+            }
+        } else {
+            ctx_vision.reset(mtmd_init_from_file(mmproj_path, model, mparams));
+        }
         if (!ctx_vision.get()) {
             LOG_ERR("Failed to load vision model from %s\n", mmproj_path);
             exit(1);
@@ -366,6 +404,66 @@ static std::string chat_add_and_format(mtmd_cli_context & ctx, common_chat_msg &
     return formatted;
 }
 
+// transient vision: load the projector once for all media chunks of the message, keep their embeddings on the host,
+// free the projector and restore the LLM memory; embds[i] holds the embeddings of chunk i
+static int encode_media_transient(mtmd_cli_context & ctx, const mtmd_input_chunks * chunks, std::vector<std::vector<float>> & embds) {
+    const size_t n_chunks = mtmd_input_chunks_size(chunks);
+    embds.assign(n_chunks, {});
+
+    bool has_media = false;
+    for (size_t i = 0; i < n_chunks; i++) {
+        has_media = has_media || mtmd_input_chunk_get_type(mtmd_input_chunks_get(chunks, i)) != MTMD_INPUT_CHUNK_TYPE_TEXT;
+    }
+    if (!has_media) {
+        return 0;
+    }
+
+    mtmd_context * full = mtmd_helper_transient_acquire(ctx.tv);
+    if (!full) {
+        return 1;
+    }
+
+    const size_t n_embd = llama_model_n_embd_inp(ctx.model);
+    int ret = 0;
+    for (size_t i = 0; ret == 0 && i < n_chunks; ) {
+        auto chunk = mtmd_input_chunks_get(chunks, i);
+        if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            i++;
+            continue;
+        }
+        // as many consecutive media chunks as one batch takes
+        mtmd::batch_ptr mbatch(mtmd_batch_init(full));
+        GGML_ASSERT(mtmd_batch_add_chunk(mbatch.get(), chunk) == 0);
+        size_t j = i + 1;
+        for (; j < n_chunks; j++) {
+            auto next = mtmd_input_chunks_get(chunks, j);
+            if (mtmd_input_chunk_get_type(next) == MTMD_INPUT_CHUNK_TYPE_TEXT || mtmd_batch_add_chunk(mbatch.get(), next) != 0) {
+                break;
+            }
+        }
+        const int64_t t0 = ggml_time_ms();
+        if (mtmd_batch_encode(mbatch.get()) != 0) {
+            LOG_ERR("Failed to encode media chunks %zu..%zu\n", i, j - 1);
+            ret = 1;
+            break;
+        }
+        LOG_INF("media chunks %zu..%zu encoded in %d ms\n", i, j - 1, (int) (ggml_time_ms() - t0));
+        for (size_t k = i; k < j; k++) {
+            auto c = mtmd_input_chunks_get(chunks, k);
+            const float * e = mtmd_batch_get_output_embd(mbatch.get(), c);
+            GGML_ASSERT(e != nullptr);
+            embds[k].assign(e, e + mtmd_input_chunk_get_n_tokens(c)*n_embd);
+        }
+        i = j;
+    }
+
+    if (mtmd_helper_transient_release(ctx.tv) != 0) {
+        return 1;
+    }
+
+    return ret;
+}
+
 static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
     inject_test_response_marker();
 
@@ -428,6 +526,11 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
     ctx.bitmaps.entries.clear();
     ctx.videos.clear();
 
+    std::vector<std::vector<float>> embds_transient;
+    if (ctx.transient && encode_media_transient(ctx, chunks.ptr.get(), embds_transient) != 0) {
+        return 1;
+    }
+
     // batch encode all media chunks, then decode each
     size_t n_chunks = mtmd_input_chunks_size(chunks.ptr.get());
     auto eval_chunk = [&](size_t i) -> int {
@@ -451,7 +554,7 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
             }
             ctx.n_past = new_n_past;
         } else {
-            if (i >= batch_end) {
+            if (!ctx.transient && i >= batch_end) {
                 // create and encode a new batch with as many media chunks as possible
                 mtmd_batch_clear(mbatch.get());
                 res = mtmd_batch_add_chunk(mbatch.get(), chunk);
@@ -485,16 +588,11 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
             }
 
             llama_pos new_n_past = ctx.n_past;
-            res = mtmd_helper_decode_batch_chunk(ctx.ctx_vision.get(),
-                        ctx.lctx,
-                        chunk,
-                        mbatch.get(),
-                        ctx.n_past,
-                        0, // seq_id
-                        ctx.n_batch,
-                        &new_n_past,
-                        nullptr, nullptr
-                    );
+            res = ctx.transient
+                ? mtmd_helper_decode_image_chunk(ctx.ctx_vision.get(), ctx.lctx, chunk,
+                            embds_transient[i].data(), ctx.n_past, 0, ctx.n_batch, &new_n_past, nullptr, nullptr)
+                : mtmd_helper_decode_batch_chunk(ctx.ctx_vision.get(), ctx.lctx, chunk,
+                            mbatch.get(), ctx.n_past, 0, ctx.n_batch, &new_n_past, nullptr, nullptr);
             if (res != 0) {
                 LOG_ERR("Unable to decode media chunk %zu\n", i);
                 return 1;

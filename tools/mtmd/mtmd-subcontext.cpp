@@ -68,7 +68,8 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device) {
 }
 
 mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
-                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
+                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data, bool no_alloc) :
+        no_alloc(no_alloc) {
     threadpool = mtmd_threadpool_init(n_threads);
 
     backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
@@ -187,8 +188,13 @@ void mtmd_backends::reserve_output() {
 
 std::map<ggml_backend_dev_t, size_t> mtmd_backends::get_mem_compute() const {
     std::map<ggml_backend_dev_t, size_t> res;
-    for (ggml_backend_t b : ptrs) {
-        res[ggml_backend_get_device(b)] += ggml_backend_sched_get_buffer_size(sched.get(), b);
+    for (size_t i = 0; i < ptrs.size(); ++i) {
+        ggml_backend_t b = ptrs[i];
+        if (no_alloc) {
+            res[ggml_backend_get_device(b)] += i < mem_measured.size() ? mem_measured[i] : 0;
+        } else {
+            res[ggml_backend_get_device(b)] += ggml_backend_sched_get_buffer_size(sched.get(), b);
+        }
     }
     return res;
 }
@@ -641,8 +647,18 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
             backends.output_size = std::max(backends.output_size, ggml_backend_buft_get_alloc_size(backends.bufts.front(), out));
         }
     }
-    ggml_backend_sched_reserve(backends.sched.get(), gf);
-    backends.last_graph_sig = 0;
+    if (backends.no_alloc) {
+        // measure only: no compute buffer is allocated
+        std::vector<size_t> sizes(backends.ptrs.size(), 0);
+        ggml_backend_sched_reserve_size(backends.sched.get(), gf, sizes.data());
+        backends.mem_measured.resize(sizes.size(), 0);
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            backends.mem_measured[i] = std::max(backends.mem_measured[i], sizes[i]);
+        }
+    } else {
+        ggml_backend_sched_reserve(backends.sched.get(), gf);
+        backends.last_graph_sig = 0;
+    }
 
     const int n_splits = ggml_backend_sched_get_n_splits(backends.sched.get());
     const int n_nodes  = ggml_graph_n_nodes(gf);
@@ -1220,6 +1236,11 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     // [QWEN_VIDEO] for video models, the batch dimension is used as temporal dimension for merged frames
     if (!support_batch && n_batch_cur > model.n_temporal_merge()) {
         LOG_ERR("%s: batch size %d exceeds maximum supported batch/temporal-merge size %d\n", __func__, n_batch_cur, model.n_temporal_merge());
+        return false;
+    }
+
+    if (backends.no_alloc) {
+        LOG_ERR("%s: the context has no weights (metadata only), it cannot encode\n", __func__);
         return false;
     }
 

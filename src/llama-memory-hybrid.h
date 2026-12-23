@@ -43,7 +43,9 @@ public:
     const layer_filter_cb & filter_recr = nullptr,
                             /* K/V of the sparse attention layers in a mapped file in this dir */
                const char * attn_mmap_dir = nullptr,
-    const layer_filter_cb & filter_attn_mmap = nullptr);
+    const layer_filter_cb & filter_attn_mmap = nullptr,
+                            /* elastic capacity of the attention cache, see llama_kv_cache */
+                 uint32_t   kv_size_init = 0);
 
     ~llama_memory_hybrid() = default;
 
@@ -81,6 +83,9 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
+    void page_units(std::vector<llama_memory_page_unit> & res) override;
+
+    void elastic_caches(std::vector<llama_kv_cache *> & res) override;
 
     //
     // llama_memory_hybrid specific API

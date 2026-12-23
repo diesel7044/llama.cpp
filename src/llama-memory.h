@@ -11,6 +11,7 @@
 struct llama_ubatch;
 
 class llama_batch_allocr;
+class llama_kv_cache;
 
 class llama_io_write_i;
 class llama_io_read_i;
@@ -29,6 +30,9 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // elastic KV capacity (LLAMA_KV_ELASTIC): the cells the attention caches start with; 0: the full size, not elastic
+    uint32_t kv_size_init;
 };
 
 // the tensor contexts and backend buffers of a memory instance
@@ -56,6 +60,21 @@ struct llama_memory_bufs {
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bufs;
 
     const bool no_alloc;
+};
+
+// opt-in paging, see llama-memory-pager.h
+struct llama_memory_page_range {
+    size_t offs;
+    size_t size;
+};
+
+// one (ggml context, backend buffer) pair of a memory module, released and restored as a whole
+struct llama_memory_page_unit {
+    llama_memory_bufs * bufs = nullptr;
+    size_t              idx  = 0; // index into bufs->bufs
+
+    // the byte ranges of t that hold live data, in increasing order; the whole tensor when not set
+    std::function<void(const ggml_tensor * t, std::vector<llama_memory_page_range> & res)> live_ranges;
 };
 
 enum llama_memory_status {
@@ -159,6 +178,20 @@ struct llama_memory_i {
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
+
+    //
+    // paging (opt-in, see llama-memory-pager.h)
+    //
+
+    // append the buffers that can be released and restored; append nothing if the memory type does not support paging
+    virtual void page_units(std::vector<llama_memory_page_unit> & res) { (void) res; }
+
+    //
+    // elastic capacity (opt-in, see llama-memory-elastic.h)
+    //
+
+    // append the elastic caches; they hold the same cells and are resized together
+    virtual void elastic_caches(std::vector<llama_kv_cache *> & res) { (void) res; }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

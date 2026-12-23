@@ -66,9 +66,14 @@ struct mtmd_backends {
     // the reserve splits the graph in place, so the graph to allocate is built again after it
     ggml_cgraph * alloc_graph(const std::function<ggml_cgraph * ()> & build);
 
+    // no_alloc: the weights have no data and the reserves only measure, see mtmd_init_from_file_meta()
+    // nothing may be computed, except the host-side audio preprocessing
+    bool no_alloc = false;
+    std::vector<size_t> mem_measured; // per entry of ptrs, the largest measured compute buffer
+
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
-                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
+                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data, bool no_alloc = false);
     ~mtmd_backends();
 
     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;

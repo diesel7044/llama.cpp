@@ -121,7 +121,9 @@ public:
                        bool   is_indexer = false,
         // keep the K/V of the filtered layers (all if filter_mmap is null) in a file in this dir, mapped to host memory
                  const char *   mmap_dir = nullptr,
-        const layer_filter_cb & filter_mmap = nullptr);
+        const layer_filter_cb & filter_mmap = nullptr,
+        // elastic capacity (LLAMA_KV_ELASTIC): the cells to start with, at most kv_size; 0: the full size, not elastic
+                   uint32_t   kv_size_init = 0);
 
     ~llama_kv_cache() = default;
 
@@ -166,6 +168,10 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    void page_units(std::vector<llama_memory_page_unit> & res) override;
+
+    void elastic_caches(std::vector<llama_kv_cache *> & res) override;
+
     //
     // llama_kv_cache specific API
     //
@@ -200,6 +206,40 @@ public:
 
     // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
     void state_clear(llama_seq_id seq_id);
+
+    //
+    // elastic capacity (opt-in, see llama-memory-elastic.h)
+    //
+    // the K/V tensors hold get_size() cells per stream, the cell metadata as many; get_size_max() is the configured size
+    //
+
+    bool     get_elastic()  const { return elastic; }
+    uint32_t get_size_max() const { return size_max; }
+
+    // device bytes of one cell, in all layers and streams
+    size_t elastic_bytes_per_cell() const;
+
+    // device bytes of the K/V buffers
+    size_t elastic_bytes() const { return total_size(); }
+
+    // used cells of the fullest stream, and the highest used cell + 1 of all streams
+    uint32_t elastic_used() const;
+    uint32_t elastic_used_max_p1() const;
+
+    // set the capacity to n cells per stream: each layer buffer is allocated again and its live cells copied, one layer
+    // at a time, so the extra memory during the call is one layer buffer. the cells [n, get_size()) must be empty
+    // on failure the old capacity is kept; if that undo fails too, elastic_consistent() is false
+    bool elastic_resize(uint32_t n);
+
+    // all layer buffers hold get_size() cells
+    bool elastic_consistent() const;
+
+    // while set, get_size() and the tensor shapes are the maximum size, so that the worst-case graphs can be reserved
+    // the tensors keep their smaller buffers: such graphs can be reserved but never computed
+    void elastic_reserve(bool full);
+
+    // called when a state read needs a capacity of n cells; returns false if it cannot have them
+    void elastic_set_grow_cb(std::function<bool(uint32_t n)> cb) { elastic_grow_cb = std::move(cb); }
 
     //
     // graph_build API
@@ -376,6 +416,24 @@ private:
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
+
+    // elastic capacity: each layer has a buffer of its own, ctxs_bufs.bufs[i] holds layers[i]
+    bool     elastic      = false;
+    uint32_t size_max     = 0;
+    uint32_t size_reserve = 0; // set by elastic_reserve(true)
+
+    std::vector<uint32_t> size_reserve_layers; // the capacity of each layer buffer during elastic_reserve(true)
+
+    std::function<bool(uint32_t n)> elastic_grow_cb;
+
+    // the capacity of a layer buffer, from the shape of its K tensor
+    uint32_t elastic_buf_size(size_t i) const;
+
+    // reallocate the buffer of layers[i] for n cells and copy the live cells
+    bool elastic_resize_buf(size_t i, uint32_t n);
+
+    // grow the capacity so that a state read can place n_need more cells in strm
+    bool elastic_grow_for(uint32_t strm, uint32_t n_need);
 
     size_t total_size() const;
 

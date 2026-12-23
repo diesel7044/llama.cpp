@@ -146,6 +146,18 @@ MTMD_API mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
                                             const struct llama_model * text_model,
                                             const struct mtmd_context_params ctx_params);
 
+// metadata only (experimental, for transient vision): the weights are not loaded and no compute buffer is allocated,
+// the context holds the hyperparameters and a few KB of tensor metadata
+// it tokenizes and preprocesses media exactly like a full context of the same file and parameters (the chunks are
+// interchangeable), but it cannot encode: mtmd_encode*() and mtmd_batch_encode() fail
+// return nullptr on failure
+MTMD_API mtmd_context * mtmd_init_from_file_meta(const char * mmproj_fname,
+                                                 const struct llama_model * text_model,
+                                                 const struct mtmd_context_params ctx_params);
+
+// true for a context made by mtmd_init_from_file_meta()
+MTMD_API bool mtmd_is_meta(const mtmd_context * ctx);
+
 MTMD_API void mtmd_free(mtmd_context * ctx);
 
 // whether we need to set non-causal mask before llama_decode

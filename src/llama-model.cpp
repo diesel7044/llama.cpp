@@ -3181,7 +3181,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* filter_recr       */ std::move(layers.recr),
             /* filter_idx        */ std::move(layers.idx),
             /* attn_mmap_dir     */ cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str(),
-            /* filter_attn_mmap  */ std::move(filter_attn_mmap));
+            /* filter_attn_mmap  */ std::move(filter_attn_mmap),
+            /* kv_size_init      */ params.kv_size_init);
     }
 
     return new llama_memory_hybrid(
@@ -3202,7 +3203,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         /* offload           */ cparams.offload_kqv,
         /* unified           */ cparams.kv_unified,
         /* filter_attn       */ std::move(layers.attn),
-        /* filter_recr       */ std::move(layers.recr));
+        /* filter_recr       */ std::move(layers.recr),
+        /* attn_mmap_dir     */ nullptr,
+        /* filter_attn_mmap  */ nullptr,
+        /* kv_size_init      */ params.kv_size_init);
 }
 
 llama_model::memory_layers llama_model::get_memory_layers(const llama_memory_params & /*params*/, const llama_cparams & /*cparams*/) const {
@@ -3261,7 +3265,12 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
             nullptr,
             filter,
             nullptr,
-            nullptr);
+            nullptr,
+            "",
+            false,
+            nullptr,
+            nullptr,
+            params.kv_size_init);
 }
 
 llama_model::memory_layers llama_model::get_memory_layers_trunk() const {

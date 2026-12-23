@@ -975,7 +975,7 @@ struct mtmd_context {
 
         // no_alloc only measures memory, nothing is computed
         backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
-                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data);
+                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data, no_alloc);
 
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
         mtmd_subctx_params sctx_params {
@@ -1715,6 +1715,23 @@ mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return nullptr;
     }
+}
+
+mtmd_context * mtmd_init_from_file_meta(const char * mmproj_fname,
+        const struct llama_model * text_model,
+        const struct mtmd_context_params ctx_params) {
+    try {
+        mtmd_context_params params = ctx_params;
+        params.warmup = false;
+        return new mtmd_context(mmproj_fname, text_model, params, /* no_alloc */ true);
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        return nullptr;
+    }
+}
+
+bool mtmd_is_meta(const mtmd_context * ctx) {
+    return ctx->backends && ctx->backends->no_alloc;
 }
 
 void mtmd_free(mtmd_context * ctx) {

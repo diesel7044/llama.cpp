@@ -41,16 +41,19 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     const layer_filter_cb & filter_recr,
     const layer_filter_cb & filter_idx,
                const char * attn_mmap_dir,
-    const layer_filter_cb & filter_attn_mmap) :
+    const layer_filter_cb & filter_attn_mmap,
+                 uint32_t   kv_size_init) :
     llama_memory_hybrid(
         model,
         no_alloc,
         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, rs_replay, offload, unified,
-        filter_attn, filter_recr, attn_mmap_dir, filter_attn_mmap),
+        filter_attn, filter_recr, attn_mmap_dir, filter_attn_mmap, kv_size_init),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
+        // with --kv-offload-dir the attention cache is not elastic, so the indexer must not be either
+        const uint32_t idx_kv_size_init = attn_mmap_dir ? 0 : kv_size_init;
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
         std::fill(hparams_idx.n_head_kv_arr.begin(), hparams_idx.n_head_kv_arr.end(), 1);
         // a k-pool indexer caches its per-token rows and the pooled key side by side
@@ -70,8 +73,13 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_");
-    }()) {}
+            nullptr, filter_idx, nullptr, nullptr, "idx_", false, nullptr, nullptr, idx_kv_size_init);
+    }()) {
+    // the indexer rows follow the attention cells one to one, so both caches hold the same cells
+    if (mem_idx && (mem_idx->get_elastic() != get_mem_attn()->get_elastic() || mem_idx->get_size() != get_mem_attn()->get_size())) {
+        throw std::runtime_error("the attention and indexer caches must both be elastic or not, with the same size");
+    }
+}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
@@ -126,7 +134,12 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         // prepare the attention cache
         auto heads_attn = get_mem_attn()->prepare(ubatches);
         if (heads_attn.empty()) {
-            LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
+            // an elastic cache below its maximum size grows and the batch is tried again, see llama_context::decode
+            if (get_mem_attn()->get_elastic() && get_mem_attn()->get_size() < get_mem_attn()->get_size_max()) {
+                LLAMA_LOG_DEBUG("%s: failed to prepare attention ubatches\n", __func__);
+            } else {
+                LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
+            }
             return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
 
@@ -264,6 +277,21 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
     // [TAG_HYBRID_IDX_STATE] the indexer section goes last, so it is a pure suffix: an old reader stops early instead of misparsing it
     if (mem_idx) {
         mem_idx->state_write(io, seq_id, flags);
+    }
+}
+
+void llama_memory_hybrid_idx::page_units(std::vector<llama_memory_page_unit> & res) {
+    llama_memory_hybrid::page_units(res);
+    // the indexer rows (key | pooled key) follow the attention cells one to one
+    if (mem_idx) {
+        mem_idx->page_units(res);
+    }
+}
+
+void llama_memory_hybrid_idx::elastic_caches(std::vector<llama_kv_cache *> & res) {
+    llama_memory_hybrid::elastic_caches(res);
+    if (mem_idx) {
+        mem_idx->elastic_caches(res);
     }
 }
 

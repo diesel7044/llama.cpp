@@ -4739,7 +4739,22 @@ struct mtmd_model_loader {
             }
 
             // alloc memory and offload data
-            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            if (no_alloc) {
+                // no device memory: a dummy buffer marks the weights as allocated, so that a measuring
+                // scheduler does not count them in the compute buffer (as llama_model does with no_alloc)
+                model.buf.reset(ggml_backend_buft_alloc_buffer(buft, 0));
+                if (!model.buf) {
+                    throw std::runtime_error(mtmd_format("%s: failed to create a dummy buffer\n", __func__));
+                }
+                for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t != nullptr; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+                    t->buffer = model.buf.get();
+                }
+            } else {
+                model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+                if (!model.buf) {
+                    throw std::runtime_error(mtmd_format("%s: failed to allocate the weight buffer\n", __func__));
+                }
+            }
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
             if (!no_alloc) {
