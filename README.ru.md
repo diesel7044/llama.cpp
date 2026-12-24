@@ -103,3 +103,7 @@ mkdir -p "$LLAMA_KV_SPILL_DIR"
 ## Лицензия
 
 MIT, как и у llama.cpp. См. [LICENSE](LICENSE).
+
+## Contact
+
+mike@tolok.us

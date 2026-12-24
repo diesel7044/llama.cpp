@@ -110,3 +110,7 @@ The original llama.cpp README is in [README.llama.cpp.md](README.llama.cpp.md).
 ## License
 
 MIT, like llama.cpp. See [LICENSE](LICENSE).
+
+## Contact
+
+mike@tolok.us
