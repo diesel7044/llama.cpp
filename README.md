@@ -5,7 +5,7 @@
 **Run a much larger context with images on a machine with little memory:<br/>the vision projector borrows memory from the context for a few seconds per image, and gives it back without losing a single token.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Based on llama.cpp b13710](https://img.shields.io/badge/based%20on-llama.cpp%20b13710-orange.svg)](https://github.com/ggml-org/llama.cpp/releases/tag/b13710)
+[![Based on llama.cpp b13712](https://img.shields.io/badge/based%20on-llama.cpp%20b13712-orange.svg)](https://github.com/ggml-org/llama.cpp/releases/tag/b13712)
 [![Tested: Vulkan + CPU](https://img.shields.io/badge/tested-Vulkan%20%7C%20CPU-green.svg)](docs/kv-paging/testing.md)
 [![Status: experimental](https://img.shields.io/badge/status-experimental-yellow.svg)](docs/kv-paging/limitations.md)
 

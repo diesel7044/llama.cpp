@@ -5,7 +5,7 @@
 **Запускайте гораздо более длинный контекст с изображениями на машине с малым объёмом памяти:<br/>проектор (модуль зрения) занимает память у контекста на несколько секунд на каждое изображение и возвращает её, не потеряв ни одного токена.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Based on llama.cpp b13710](https://img.shields.io/badge/based%20on-llama.cpp%20b13710-orange.svg)](https://github.com/ggml-org/llama.cpp/releases/tag/b13710)
+[![Based on llama.cpp b13712](https://img.shields.io/badge/based%20on-llama.cpp%20b13712-orange.svg)](https://github.com/ggml-org/llama.cpp/releases/tag/b13712)
 [![Tested: Vulkan + CPU](https://img.shields.io/badge/tested-Vulkan%20%7C%20CPU-green.svg)](docs/kv-paging/ru/testing.md)
 [![Status: experimental](https://img.shields.io/badge/status-experimental-yellow.svg)](docs/kv-paging/ru/limitations.md)
 
